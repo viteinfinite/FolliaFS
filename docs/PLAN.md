@@ -1,0 +1,112 @@
+# Follia — Checkpoint Plan
+
+Source: [SPEC.md](SPEC.md). Built with the checkpoint-driven flow: each checkpoint is implemented by a fresh subagent, reviewed and deployed by the main thread, then approved by the user before the next starts.
+
+Checkpoints follow the spec's roadmap phases. Each one ships to `dev` on its own.
+
+## Layout (target)
+
+```
+FolliaFS/
+  Cargo.toml                 # Rust workspace
+  crates/
+    follia-core/             # pure functions: paths, hashing, edits, regex, JSON Patch, diff, preconditions, schema
+    follia-wasm/             # wasm-bindgen wrapper around follia-core for the Durable Object
+    follia-client/           # protocol types + WebSocket client (native)
+    follia-cli/              # `follia` binary
+  worker/                    # Cloudflare Worker, NamespaceDO, ControlDO (TypeScript), wrangler config, vitest-pool-workers tests
+  packages/
+    client-ts/               # TS client (read, commit, subscribe)
+    editor-ui/               # editing UI
+  docs/
+```
+
+Environments: `dev` (wrangler env, `follia-dev` Worker) for every checkpoint; `staging` when PITR, tiered cache and purges need the real platform.
+
+## Phase 0 — Demo
+
+Gate (spec): two agents through the CLI and a scripted UI writer update the same files with no lost update, on video in under two minutes.
+
+### CP1 — Rust core, pure functions
+Workspace + `follia-core`: path normalization (relative, no `..`, no control chars, length cap, prefixes end in `/`, `.follia/` reserved flag), SHA-256 content hash, `str_replace` (must match once), `regex_replace` (`regex` crate, caps on pattern size, compiled size, match count; `expect_matches`), JSON Patch incl. `test`, unified diff (3 lines context), precondition evaluator (file `expect` version/`absent`, folder `membership_seq`/`content_seq`) over an in-memory state, structured errors (`conflict`, `invalid`, `not_found`, `forbidden`, `too_large`, `match_count`). No I/O.
+· **Check:** `cargo test -p follia-core`; named tests mapped to contract points 2–4 and 6.
+
+### CP2 — Worker + Durable Object skeleton on dev
+`git init`; `worker/` with wrangler config; SQLite-backed `NamespaceDO` with schema for `files`, `blobs`, `commits`, `file_versions`, `idempotency`, `meta`; `follia-wasm` (wasm-pack, `wasm-opt`, trimmed regex Unicode tables) loaded lazily in the DO and recreated after a trap; `wrangler check startup`. Worker routes `/v1/ns/:ns/...` to the DO by name over RPC. `GET /health`, `GET /v1/ns/:ns/_info` (schema version, epoch, core version from WASM).
+· **Check:** `curl …/v1/ns/demo/_info` on dev returns JSON with the WASM core version.
+· **External:** Cloudflare account + `wrangler login`; `rustup target add wasm32-unknown-unknown`.
+
+### CP3 — Commit, read, list over WebSocket
+The core primitive. Commit in `transactionSync`: `write`, `edit`, `regex_replace`, `patch`, `delete`, `move` (directory move expands per file), strict `expect`, file read-set + folder preconditions, tombstones, per-path monotonic versions, row-minimal writes, blob dedup + compression above 1 KB, limits (4 MB file, 8 MB / 500 ops per commit, SQL batching), conflict response with diff + intervening commits. `read`, `list`, `batch`. In-memory LRU of hot files. JSON over hibernating WebSocket with request ids. Phase-0 auth: static dev tokens from a Worker secret (token → identity, kind, namespace, read/write); every commit records the identity.
+· **Check:** vitest-pool-workers suite (real DO + SQLite) covering UC1.3 and UC2 atomicity; `scripts/ws-demo.mjs` against dev shows a commit, then a stale commit failing with a diff.
+
+### CP4 — Rust client crate + CLI `follia`
+`follia-client` (pipelined WS) and `follia-cli`: `read`, `list`, `write`, `edit`, `regex`, `patch`, `mv`, `rm`, `commit` (ops JSON on stdin). JSON on stdout, content on stdin, exit codes 0/3/4/5. Per-agent-session state file (`FOLLIA_SESSION`) records read/list versions and attaches them as `expect`/`reads`/`folders` (contract 5). Config via `FOLLIA_URL`, `FOLLIA_TOKEN`, `FOLLIA_NS`.
+· **Check:** UC1.1 and UC1.3 by hand against dev: two sessions read v1, one edits, the other exits 3 with a diff.
+
+### CP5 — Idempotency, epochs, snapshot reads
+`idempotency` (epoch, token, key; payload hash; 24 h; failed commits re-evaluated). `ControlDO` holding each namespace's authoritative epoch; namespace checks on wake, on mismatch clears leases/sessions/idempotency, clients get `epoch_changed`. Admin route to bump an epoch (simulated restore). `read` with `at_seq` (`snapshot_expired` for old epoch), `if_hash` → `not_modified`, `since_version` → diff under 40 %. Minimal alarm scheduler (idempotency expiry), armed only with work.
+· **Check:** CLI retry with the same key → same result; different payload → refused; bump epoch → CLI gets `epoch_changed`.
+
+### CP6 — Snapshot web serving
+Public site per namespace on workers.dev (path or host → namespace), HTML with `max-age=3`, SWR, ETag (epoch+seq+hash+rewriter version); `HTMLRewriter` per the rewriter contract (attrs, srcset candidates, import map, `follia-seq` meta, skip external/`data:`/`blob:`/`#`/`a[href]`/forms/canonical); CSS `url()`/`@import` rewrite; `/_s/<epoch>-<seq>/<path>` immutable, 404/410 `no-store` rules; content types by extension, `index.html`, `404.html`; Workers Cache keys excluding Worker version; tiny `follia.fetch()` helper.
+· **Check:** UC3: regex-edit `deck/index.html` via CLI, page updates within ~3 s; view source shows `/_s/` asset URLs; unchanged assets keep their URL.
+· **Then:** record the Phase 0 gate demo (two CLI agents + a scripted writer, no lost update).
+
+## Phase 1 — Five users
+
+### CP7 — Audit and undo
+`log`, `blame`, `revert` (new commit, normal preconditions); CLI commands.
+· **Check:** commit, `follia log`, `follia revert <seq>`; revert over a newer change conflicts.
+
+### CP8 — Real tokens and validation
+Per-writer tokens in `ControlDO`: scoped to namespace + path globs, read/write, expiry, revocable; admin role. `.follia/` admin-only. JSON Schema rules under `.follia/` (`jsonschema` crate in WASM), run after ops; `invalid` with errors. `regex_replace` without `expect` only for non-agent opt-out. CLI `follia token create|revoke`.
+· **Check:** schema on `data/prices.json` → bad commit exits 4; agent token touching `.follia/` or outside its globs exits 5; revoked token is refused.
+
+### CP9 — Change stream + TS client
+`subscribe(prefix, since_seq)` on hibernating sockets, subscriptions in SQLite, attachment holds a connection id, auto-response heartbeats, one frame per commit, `resync`. `packages/client-ts`: read, list, commit, subscribe, reconnect with `since_seq`. CLI `follia watch`.
+· **Check:** `node examples/backend.mjs` (UC5) prints changes live while committing via CLI; drop and restore network → resumes without gaps.
+
+### CP10 — Leases, explicit rebase, history pruning
+`lease(path, ttl)` with alarm expiry; `rebase: true` on `edit` (same token identity only, never over human/live-session commits, lists rebased commits, CLI marks file unseen). `history_floor_seq`, 30 days, 2 GB budget, 1 h min floor age, blob GC by reference, `too_large` when budget cannot be met; all on the single multiplexed alarm.
+· **Check:** same-agent rebase succeeds, human-intervening rebase conflicts; lease appears then expires; tests with shrunk retention/budget.
+
+### CP11 — `follia clone` / `pull` / `push`
+Working copy with recorded versions and hashes; `push` commits changes with bases, server always wins; `pull` updates clean files, reports dirty ones.
+· **Check:** UC4: clone, edit in VS Code, push; conflicting CLI edit first → push reports it.
+
+### CP12 — Editing UI, plain mode
+Static app served by the Worker: file tree, editor, version-checked autosave, subscription to the open file, side-by-side conflict view ("the agent changed this abstract"), log + revert.
+· **Check:** UC1.2 and UC1.3 in the browser against dev while an agent edits via CLI.
+
+### CP13 — Harness client
+Harness tools replacing `view`/`str_replace`/`create`: model-seen version tracking, persistent socket, connection-bound leases, coalesced notifications at next tool call; Python `follia` module for code mode.
+· **Check:** scripted harness run on UC1.1 and UC1.3.
+
+## Phase 2 — Live humans
+
+### CP14 — Live co-editing, session lifecycle
+`yrs` in WASM: handoff on second editor (server seeds), `ydoc_sessions`/`ydoc_updates` persisted on receipt, 15 s save alarm with compaction + attribution, back-to-one teardown, stale `session_id` reload. Schema-less files only.
+· **Check:** two windows co-edit `talks/…md`; versions appear ~every 15 s in `follia log`.
+
+### CP15 — Live co-editing, outside writes + live pages
+Save-before-outside-write; agent `edit` as Yjs update when anchor matches once; outside writes as Yjs updates from a minimal UTF-16 diff; delete/move/revert end the session in the same transaction. Optional live-page reload socket.
+· **Check:** with two windows open, `follia edit` lands in both without conflict; `follia write` conflicts with a diff; site page reloads on commit.
+
+## Phase 3 — Scale-out (not planned in detail)
+R2 snapshots by content hash, MCP wrapper, git export, nightly backups to non-Cloudflare storage, staging tests for PITR / tiered cache / purges, placement hint + jurisdiction at creation (could move earlier if needed).
+
+## Decisions
+
+- **Deploy target (for now): local only.** "Deploy to dev" means `wrangler dev` (miniflare) on this machine; no Cloudflare account yet. Each checkpoint is committed to a local `dev` branch. Platform-only behaviour (Workers Cache, purges, PITR, location hints) is noted as unverified until a real account exists.
+- Phase 0 auth: static dev tokens from `.dev.vars`; real scoped tokens in CP8.
+
+## Design notes added during the build
+
+- `files` gains a `created_seq` column (seq at which the path last became live) so `membership_seq` can be computed separately from `content_seq` by a range scan.
+- Every change bumps the per-path version, including delete (the tombstone gets v+1; a recreate gets v+2).
+- A path may be touched by at most one op per commit.
+
+## Open questions
+
+1. Stop after Phase 0 gate (CP6) for a re-plan, or continue straight into Phase 1?
