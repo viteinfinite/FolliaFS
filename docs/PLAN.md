@@ -79,7 +79,8 @@ Working copy with recorded versions and hashes; `push` commits changes with base
 Static app served by the Worker: file tree, editor, version-checked autosave, subscription to the open file, side-by-side conflict view ("the agent changed this abstract"), log + revert.
 · **Check:** UC1.2 and UC1.3 in the browser against dev while an agent edits via CLI.
 
-### CP13 — Harness client
+### CP13 — Harness client (dropped)
+_Dropped after CP12 at the user's request; agents use the CLI. Not built._
 Harness tools replacing `view`/`str_replace`/`create`: model-seen version tracking, persistent socket, connection-bound leases, coalesced notifications at next tool call; Python `follia` module for code mode.
 · **Check:** scripted harness run on UC1.1 and UC1.3.
 
@@ -176,4 +177,4 @@ R2 snapshots by content hash, MCP wrapper, git export, nightly backups to non-Cl
 
 ## Open questions
 
-None open. (Decided after CP6: continue straight into Phase 1 without a re-plan.)
+None open. (Decided after CP6: continue straight into Phase 1 without a re-plan. Decided after CP12: drop CP13, the harness client.)
