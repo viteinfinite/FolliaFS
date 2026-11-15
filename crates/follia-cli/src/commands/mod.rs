@@ -3,7 +3,7 @@
 //! any connection), talks to the server, then records what it saw.
 
 mod blame;
-mod commit;
+pub(crate) mod commit;
 mod lease;
 mod list;
 mod log;
@@ -64,6 +64,11 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
         Command::Rm(args) => write::rm(args, &session.state)?,
         Command::Commit(args) => commit::from_stdin(args, &session.state)?,
         Command::Watch(_) => unreachable!("handled by `run` without a session"),
+        Command::Clone(_)
+        | Command::Push(_)
+        | Command::Pull(_)
+        | Command::Status(_)
+        | Command::Resolve(_) => unreachable!("handled by working_copy::run"),
     };
     commit::send(config, session, planned).await
 }

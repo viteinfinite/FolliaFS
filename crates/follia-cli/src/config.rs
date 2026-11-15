@@ -17,8 +17,22 @@ pub struct Config {
 
 impl Config {
     pub fn from_cli(cli: &Cli) -> Result<Config, CliError> {
-        let token = std::env::var("FOLLIA_TOKEN").unwrap_or_default();
-        Config::new(cli, token)
+        Config::new(cli, token_from_env())
+    }
+
+    /// For the working-copy commands, whose namespace comes from `clone`'s
+    /// argument or the clone's metadata instead of FOLLIA_NS. No session.
+    pub fn for_namespace(url: &str, namespace: &str) -> Result<Config, CliError> {
+        let token = token_from_env();
+        if token.is_empty() {
+            return Err(CliError::Usage("set FOLLIA_TOKEN".into()));
+        }
+        Ok(Config {
+            url: url.to_string(),
+            namespace: namespace.to_string(),
+            token,
+            session: None,
+        })
     }
 
     fn new(cli: &Cli, token: String) -> Result<Config, CliError> {
@@ -40,6 +54,10 @@ impl Config {
                 .map(PathBuf::from),
         })
     }
+}
+
+fn token_from_env() -> String {
+    std::env::var("FOLLIA_TOKEN").unwrap_or_default()
 }
 
 #[cfg(test)]

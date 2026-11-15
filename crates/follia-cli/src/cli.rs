@@ -1,6 +1,7 @@
 //! Command-line arguments.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use follia_core::Expect;
@@ -16,7 +17,9 @@ use crate::exit::EXIT_CODES_HELP;
         Set FOLLIA_TOKEN and FOLLIA_NS (and FOLLIA_URL, default ws://localhost:8787). \
         With FOLLIA_SESSION set to a file path, the CLI records the version of every file \
         you read and every folder you list, uses them as the base of your writes, and \
-        attaches them to each commit as preconditions. Multi-line text goes on stdin.",
+        attaches them to each commit as preconditions. Multi-line text goes on stdin.\n\n\
+        `clone`, `pull`, `push`, `status` and `resolve` work on a local folder edited in any \
+        editor; they take the namespace from `clone`'s argument and then from the clone.",
     after_help = EXIT_CODES_HELP
 )]
 pub struct Cli {
@@ -88,6 +91,23 @@ pub enum Command {
     /// Reconnects on its own without gaps or duplicates; exits 3 on resync
     /// or epoch_changed (read again), 5 when the token is refused.
     Watch(WatchArgs),
+    /// Copy a namespace, or a folder of it, into a new local folder to edit
+    /// in any editor; `push` sends your changes back, `pull` brings theirs.
+    Clone(CloneArgs),
+    /// Commit every local change of a clone in one commit, based on the
+    /// versions you pulled. The server wins: if any of those files changed
+    /// there, nothing is committed (exit 3) and the files are listed.
+    Push(PushArgs),
+    /// Bring the server's changes into a clone. Files you did not change
+    /// are updated; files you changed are never overwritten: when the
+    /// server changed them too, they are listed as conflicts (exit 3) and
+    /// the server's copy is saved under .follia-clone/theirs/.
+    Pull(WorkingCopyArgs),
+    /// Show the local changes of a clone that `push` would send (no network).
+    Status(WorkingCopyArgs),
+    /// Mark conflicts as resolved: the local file (merged by you) is now
+    /// based on the server's copy that `pull` saved, so `push` can send it.
+    Resolve(ResolveArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -398,6 +418,44 @@ pub struct WatchArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct CloneArgs {
+    /// The namespace, optionally with a folder: `demo` or `demo/talks/`.
+    /// FOLLIA_NS is not used.
+    pub source: String,
+
+    /// The folder to create (it must not exist, or be empty).
+    pub dir: PathBuf,
+}
+
+/// Where the clone is: `--dir`, else the current folder or one above it.
+#[derive(Debug, Args)]
+pub struct WorkingCopyArgs {
+    /// A folder inside the clone (default: the current folder).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct PushArgs {
+    /// Commit message (default: "follia push: N files").
+    #[arg(short = 'm', long)]
+    pub message: Option<String>,
+
+    #[command(flatten)]
+    pub working_copy: WorkingCopyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ResolveArgs {
+    /// Paths relative to the clone's root, as `pull` and `status` print them.
+    #[arg(required = true)]
+    pub paths: Vec<String>,
+
+    #[command(flatten)]
+    pub working_copy: WorkingCopyArgs,
+}
+
+#[derive(Debug, Args)]
 pub struct RevertArgs {
     /// The seq of the commit to undo (see `follia log`).
     pub seq: u64,
@@ -570,6 +628,25 @@ mod tests {
             "follia", "token", "create", "--name", "x", "--kind", "human", "--admin", "--path", "a",
         ]);
         assert!(admin_with_paths.is_err());
+    }
+
+    #[test]
+    fn working_copy_commands_parse() {
+        let parsed = Cli::try_parse_from(["follia", "clone", "demo/talks", "out"]).unwrap();
+        let Command::Clone(args) = parsed.command else {
+            panic!("expected clone");
+        };
+        assert_eq!(args.source, "demo/talks");
+        assert_eq!(args.dir, PathBuf::from("out"));
+        assert!(Cli::try_parse_from(["follia", "clone", "demo"]).is_err());
+        let parsed = Cli::try_parse_from(["follia", "push", "-m", "m", "--dir", "x"]).unwrap();
+        let Command::Push(args) = parsed.command else {
+            panic!("expected push");
+        };
+        assert_eq!(args.message.as_deref(), Some("m"));
+        assert_eq!(args.working_copy.dir, Some(PathBuf::from("x")));
+        assert!(Cli::try_parse_from(["follia", "resolve"]).is_err());
+        assert!(Cli::try_parse_from(["follia", "pull"]).is_ok());
     }
 
     #[test]

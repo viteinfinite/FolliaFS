@@ -6,6 +6,7 @@ mod config;
 mod exit;
 mod input;
 mod session;
+mod working_copy;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -19,7 +20,9 @@ use crate::exit::{CliError, EXIT_OK};
 
 /// Longest a command may wait on the server. A commit that times out may
 /// still have landed; the session is not updated, so the agent reads again.
-/// `watch` runs until it is stopped, so it has no timeout.
+/// `watch` runs until it is stopped, so it has no timeout; the working-copy
+/// commands (`clone`, `pull`, ...) may transfer a whole namespace, so they
+/// time each request instead.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
@@ -40,11 +43,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), CliError> {
+    if working_copy::handles(&cli.command) {
+        return new_runtime()?.block_on(working_copy::run(cli.command, &cli.url));
+    }
     let config = Config::from_cli(&cli)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| CliError::Io(format!("cannot start the runtime: {error}")))?;
+    let runtime = new_runtime()?;
     let runs_forever = matches!(cli.command, Command::Watch(_));
     runtime.block_on(async {
         if runs_forever {
@@ -58,4 +61,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
             )))),
         }
     })
+}
+
+fn new_runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::Io(format!("cannot start the runtime: {error}")))
 }

@@ -21,10 +21,13 @@ Exit codes:
   2  usage error (bad flags, missing FOLLIA_TOKEN or FOLLIA_NS)
   3  conflict: something changed since this session read it; read again and retry.
      Also epoch_changed: the namespace was restored; the session was reset, read again.
-     `watch`: resync or epoch_changed; read again, then watch from the new head
+     `watch`: resync or epoch_changed; read again, then watch from the new head.
+     `push`: a file changed on the server since you pulled (nothing committed);
+     `pull`: a file changed both locally and on the server (yours is kept)
   4  rejected as written: invalid, match_count, too_large, not_found,
      snapshot_expired (--at-seq or a revert below the history kept),
-     or no known version to base a write on (read the file first)
+     or no known version to base a write on (read the file first);
+     `push` of a file that is not UTF-8 text
   5  forbidden: the token cannot do this
 
 Every command prints one JSON document on stdout, errors included.";

@@ -14,10 +14,12 @@
 # rerun. The namespace is created first if needed (with the admin token).
 # The CP8 scenarios issue and revoke their own tokens and leave no
 # validation rules behind. The CP10 scenarios rebase edits and take short
-# leases. The `watch` scenario follows commits live. The
-# last scenario bumps the namespace's epoch (a simulated restore), with a
-# `follia watch` open to see it stop. Prints one PASS/FAIL line per
-# scenario; exits non-zero if any failed.
+# leases. The `watch` scenario follows commits live. The UC4 scenarios
+# clone the run's `site/` folder into a temporary folder, push, pull and
+# resolve. The last scenarios bump the namespace's epoch (a simulated
+# restore), with a `follia watch` open to see it stop, then pull the clone
+# across it. Prints one PASS/FAIL line per scenario; exits non-zero if any
+# failed.
 
 set -euo pipefail
 
@@ -693,6 +695,153 @@ check "refused token exit" "$CODE" 5
 check "refused token status" "$(jget "$OUT" status)" forbidden
 done_scenario
 
+# --- UC4: clone, edit in any editor, push; pull ---------------------------------
+
+# A person's working copy: the human token, no session file.
+WC="$WORK/wc"
+wc() { FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@" --dir "$WC"; }
+SITE="$RUN/site"
+
+scenario "UC4 clone writes every file byte for byte; edit, add and delete locally; push commits them in one commit"
+run script write "$SITE/index.md" --create <<<"# Home"
+run script write "$SITE/docs/guide.md" --create <<<"Guide v1"
+run script write "$SITE/data/old.md" --create <<<"old"
+# CRLF, a BOM, a tab, control characters, an emoji and no final newline.
+printf '\xef\xbb\xbfline one\r\n\ttab\x01\x7f \xf0\x9f\x8e\xbb\r\nno newline' >"$WORK/bytes.txt"
+run script write "$SITE/bytes.txt" --create <"$WORK/bytes.txt"
+check "seed bytes exit" "$CODE" 0
+run env FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="" "$FOLLIA" clone "$FOLLIA_NS/$SITE" "$WC"
+check "clone exit" "$CODE" 0
+check "clone files" "$(jget "$OUT" files)" 4
+check "clone prefix" "$(jget "$OUT" prefix)" "$SITE/"
+check "cloned content" "$(cat "$WC/docs/guide.md")" "Guide v1"
+check "bytes round-trip" "$(same_bytes "$WC/bytes.txt" "$WORK/bytes.txt")" same
+check "metadata recorded" "$(jget "$(cat "$WC/.follia-clone/state.json")" files docs/guide.md base version)" 1
+run env FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="" "$FOLLIA" clone "$FOLLIA_NS/$SITE" "$WC"
+check "clone into a non-empty folder exits 2" "$CODE" 2
+printf 'Guide v2\n' >"$WC/docs/guide.md"
+mkdir -p "$WC/notes"
+printf 'new note\n' >"$WC/notes/new.md"
+rm "$WC/data/old.md"
+touch "$WC/.DS_Store" "$WC/docs/.guide.md.swp"
+run wc status
+check "status exit" "$CODE" 0
+check "status changes" "$(jget "$OUT" changes | tr -d ' \n')" '[{"path":"data/old.md","change":"deleted"},{"path":"docs/guide.md","change":"modified"},{"path":"notes/new.md","change":"added"}]'
+run wc push -m "edit in my editor"
+check "push exit" "$CODE" 0
+check "push status" "$(jget "$OUT" status)" pushed
+check "pushed files" "$(jget "$OUT" files | tr -d ' \n')" '[{"path":"data/old.md","change":"deleted","version":2},{"path":"docs/guide.md","change":"modified","version":2},{"path":"notes/new.md","change":"added","version":1}]'
+PUSH_SEQ="$(jget "$OUT" seq)"
+run reader log --prefix "$SITE" --limit 1
+check "one commit" "$(jget "$OUT" commits 0 seq)" "$PUSH_SEQ"
+check "commit author" "$(jget "$OUT" commits 0 author)" alice-ui
+check "commit message" "$(jget "$OUT" commits 0 message)" "edit in my editor"
+run reader read "$SITE/docs/guide.md" "$SITE/notes/new.md" "$SITE/data/old.md" "$SITE/.DS_Store"
+check "server has the edit" "$(jget "$OUT" files 0 content)" "Guide v2"
+check "server has the new file" "$(jget "$OUT" files 1 version)" 1
+check "server deleted the file" "$(jget "$OUT" files 2 status)" not_found
+check "editor junk not pushed" "$(jget "$OUT" files 3 status)" not_found
+check "metadata follows" "$(jget "$(cat "$WC/.follia-clone/state.json")" files docs/guide.md base version)" 2
+run env FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="" sh -c "cd '$WC/docs' && '$FOLLIA' push"
+check "push again from a subfolder exit" "$CODE" 0
+check "nothing left" "$(jget "$OUT" status)" up_to_date
+done_scenario
+
+scenario "UC4 binary files: a non-UTF-8 file stops push (exit 4) until ignored; text round-trips through push"
+printf '\x89PNG\r\n\x1a\n\xff\x00' >"$WC/logo.png"
+cp "$WORK/bytes.txt" "$WC/bytes-copy.txt"
+run wc push
+check "binary push exit" "$CODE" 4
+check "not_text" "$(jget "$OUT" not_text 0)" logo.png
+check "nothing committed" "$(jget "$OUT" committed)" false
+echo "*.png" >>"$WC/.follia-clone/ignore"
+run wc push
+check "push after ignoring exit" "$CODE" 0
+check "pushed only the text" "$(jget "$OUT" files | tr -d ' \n')" '[{"path":"bytes-copy.txt","change":"added","version":1}]'
+read_raw reader "$SITE/bytes-copy.txt"
+check "pushed bytes are exact" "$(same_bytes "$WORK/raw.out" "$WORK/bytes.txt")" same
+done_scenario
+
+scenario "UC4 the server wins: a conflicting edit by another identity makes push exit 3, nothing committed"
+run agent read "$SITE/docs/guide.md"
+run agent edit "$SITE/docs/guide.md" --old "Guide v2" --new "Guide by the agent"
+check "agent edit exit" "$CODE" 0
+printf 'Guide v3, mine\n' >"$WC/docs/guide.md"
+printf '# Home, edited\n' >"$WC/index.md"
+run reader list "$SITE"
+HEAD_BEFORE="$(jget "$OUT" head_seq)"
+run wc push
+check "push exit" "$CODE" 3
+check "status" "$(jget "$OUT" status)" conflict
+check "committed" "$(jget "$OUT" committed)" false
+check "conflicting file" "$(jget "$OUT" conflicts 0 path)" docs/guide.md
+check "only that file" "$(jget "$OUT" conflicts 1)" null
+check "base version" "$(jget "$OUT" conflicts 0 base_version)" 2
+check "server version" "$(jget "$OUT" conflicts 0 server_version)" 3
+check "changed by" "$(jget "$OUT" conflicts 0 changed_by 0)" claude-agent
+check_contains "hint" "$ERR" "nothing was committed"
+run reader list "$SITE"
+check "no commit landed" "$(jget "$OUT" head_seq)" "$HEAD_BEFORE"
+run reader read "$SITE/index.md"
+check "other file not committed" "$(jget "$OUT" files 0 version)" 1
+done_scenario
+
+scenario "UC4 pull updates clean files, keeps dirty ones, saves theirs; resolve then push"
+run script read "$SITE/notes/new.md"
+run script write "$SITE/notes/new.md" --expect 1 <<<"note from the server"
+run script write "$SITE/fresh.md" --create <<<"fresh"
+run wc pull
+check "pull exit (conflict)" "$CODE" 3
+check "updated clean file" "$(jget "$OUT" updated 0)" notes/new.md
+check "created" "$(jget "$OUT" created 0)" fresh.md
+check "conflict" "$(jget "$OUT" conflicts 0 path)" docs/guide.md
+check "conflict sides" "$(jget "$OUT" conflicts 0 local)/$(jget "$OUT" conflicts 0 server)" modified/modified
+check "only one conflict" "$(jget "$OUT" conflicts 1)" null
+check "clean file content" "$(cat "$WC/notes/new.md")" "note from the server"
+check "dirty file kept" "$(cat "$WC/docs/guide.md")" "Guide v3, mine"
+check "dirty, unchanged on server, kept" "$(cat "$WC/index.md")" "# Home, edited"
+check "theirs saved" "$(cat "$WC/$(jget "$OUT" conflicts 0 theirs)")" "Guide by the agent"
+run wc push
+check "push before resolve exit" "$CODE" 3
+check "unresolved" "$(jget "$OUT" unresolved 0)" docs/guide.md
+# A server-side delete of a file changed locally.
+printf 'fresh, edited\n' >"$WC/fresh.md"
+run script rm "$SITE/fresh.md" --expect 1
+run wc pull
+check "second pull exit" "$CODE" 3
+check "deleted on server" "$(jget "$OUT" conflicts 1 path)/$(jget "$OUT" conflicts 1 server)" fresh.md/deleted
+check "file kept" "$(cat "$WC/fresh.md")" "fresh, edited"
+printf 'Guide v3, merged with the agent\n' >"$WC/docs/guide.md"
+run wc resolve docs/guide.md fresh.md
+check "resolve exit" "$CODE" 0
+check "based on theirs" "$(jget "$OUT" resolved 0 base_version)" 3
+check "theirs removed" "$(test -e "$WC/.follia-clone/theirs/docs/guide.md" && echo yes || echo no)" no
+run wc resolve docs/guide.md
+check "resolve twice exits 4" "$CODE" 4
+run wc push
+check "push after resolve exit" "$CODE" 0
+check "pushed" "$(jget "$OUT" files | tr -d ' \n')" '[{"path":"docs/guide.md","change":"modified","version":4},{"path":"fresh.md","change":"added","version":3},{"path":"index.md","change":"modified","version":2}]'
+run reader read "$SITE/docs/guide.md"
+check "server has the merge" "$(jget "$OUT" files 0 content)" "Guide v3, merged with the agent"
+run wc pull
+check "pull in sync exit" "$CODE" 0
+check "nothing to do" "$(jget "$OUT" updated)$(jget "$OUT" conflicts)" "[][]"
+done_scenario
+
+scenario "UC4 path scopes: a scoped token clones only its globs; a push outside them exits 5"
+admin token create --name "$RUN-wc" --kind human --path "$SITE/docs/**" --expires-in 1h >"$WORK/wc-token.json" 2>"$WORK/stderr"
+WC_TOKEN="$(jget "$(cat "$WORK/wc-token.json")" token)"
+run env FOLLIA_TOKEN="$WC_TOKEN" FOLLIA_SESSION="" "$FOLLIA" clone "$FOLLIA_NS/$SITE" "$WORK/wc-scoped"
+check "scoped clone exit" "$CODE" 0
+check "scoped clone files" "$(jget "$OUT" files)" 1
+printf 'x\n' >"$WORK/wc-scoped/outside.md"
+run env FOLLIA_TOKEN="$WC_TOKEN" FOLLIA_SESSION="" "$FOLLIA" push --dir "$WORK/wc-scoped"
+check "push outside the globs exit" "$CODE" 5
+check "status" "$(jget "$OUT" status)" forbidden
+run admin token revoke "$(jget "$(cat "$WORK/wc-token.json")" id)"
+check "revoke exit" "$CODE" 0
+done_scenario
+
 # --- Epochs: a restore resets every session -------------------------------------
 
 scenario "bump-epoch is admin only; afterwards the CLI exits 3 with epoch_changed and resets the session"
@@ -737,6 +886,21 @@ run agent read "$TALK"
 check "read again exit" "$CODE" 0
 run agent edit "$TALK" --old "Agents and people" --new "Agents and humans"
 check "edit after re-read exit" "$CODE" 0
+done_scenario
+
+scenario "UC4 after a restore: push exits 3 epoch_changed; pull resyncs by content and keeps local edits; push works"
+printf '# Home, after the restore\n' >"$WC/index.md"
+run wc push
+check "push exit" "$CODE" 3
+check "status" "$(jget "$OUT" status)" epoch_changed
+run wc pull
+check "pull exit" "$CODE" 0
+check "epoch changed" "$(jget "$OUT" epoch_changed)" true
+check "new epoch" "$(jget "$OUT" epoch)" "$NEW_EPOCH"
+check "local edit kept" "$(cat "$WC/index.md")" "# Home, after the restore"
+run wc push
+check "push after pull exit" "$CODE" 0
+check "pushed" "$(jget "$OUT" files 0 path)" index.md
 done_scenario
 
 if ((FAILED)); then
