@@ -106,6 +106,8 @@ R2 snapshots by content hash, MCP wrapper, git export, nightly backups to non-Cl
 - `files` gains a `created_seq` column (seq at which the path last became live) so `membership_seq` can be computed separately from `content_seq` by a range scan.
 - Every change bumps the per-path version, including delete (the tombstone gets v+1; a recreate gets v+2).
 - A path may be touched by at most one op per commit.
+- CLI read set: reads and listed folders since the last commit are attached to the next commit; cleared after a successful commit and after a conflict (decided after CP4).
+- Commits require an `idempotency_key`; the payload hash is computed in Rust over the parsed commit.
 
 ## Open questions
 
