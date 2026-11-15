@@ -5,16 +5,20 @@ import { defineConfig } from "vitest/config";
 // bump never closes another test's sockets.
 const EPOCH_NAMESPACES = Array.from({ length: 12 }, (_, index) => `epoch-${index + 1}`);
 
+// Namespaces served as sites by test/site.test.ts: each site test gets its own,
+// so root files (`index.html`, `404.html`) never collide.
+const SITE_NAMESPACES = Array.from({ length: 12 }, (_, index) => `site-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,
-// `epoch-*` for epoch changes.
+// `epoch-*` for epoch changes, `site-*` for web serving.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
     kind: "agent",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES],
   },
   "test-human-token": {
     identity: "test-human",
@@ -35,7 +39,7 @@ const TEST_TOKENS = {
     kind: "human",
     admin: true,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES],
   },
   "test-other-token": {
     identity: "other-agent",

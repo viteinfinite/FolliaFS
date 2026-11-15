@@ -1,0 +1,26 @@
+body {
+  margin: 0 auto;
+  max-width: 44rem;
+  padding: 1rem;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding-left: 0.5rem;
+  /* Root-absolute: the Worker points it into this stylesheet's snapshot. */
+  background: url(/deck/logo.svg) no-repeat right center / 2rem;
+}
+
+.slide {
+  border-top: 1px solid #ccc;
+  padding: 0.5rem 0;
+}
+
+.seq {
+  color: #666;
+  font-size: 0.9rem;
+}

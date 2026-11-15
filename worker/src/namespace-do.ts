@@ -22,6 +22,7 @@ import { onEpochChanged } from "./epoch";
 import { handleFrame } from "./messages";
 import { type AuthenticatedCaller, isObject } from "./protocol";
 import { migrate } from "./schema";
+import { assetSeqs, type AssetSeqs, currentSiteFile, type CurrentSiteFile, snapshotFile, type SnapshotFile } from "./site/queries";
 import { NamespaceStore } from "./storage";
 
 /** What `GET /v1/ns/:ns/_info` reports about a namespace. */
@@ -88,6 +89,26 @@ export class NamespaceDO extends DurableObject<Env> {
     this.recordNamespace(namespace);
     await this.ctx.blockConcurrencyWhile(() => this.syncEpoch(namespace));
     return this.store.epoch();
+  }
+
+  // -- web serving (src/site/): public, read-only lookups ------------------
+
+  /** The first live file among `candidates` (normalized paths), with the epoch and head seq. */
+  async siteFile(namespace: string, candidates: string[]): Promise<CurrentSiteFile> {
+    await this.ensureEpoch(namespace);
+    return currentSiteFile(this.store, candidates);
+  }
+
+  /** The seq that last changed each live path at or before `atSeq`, for the HTML rewriter. */
+  async siteAssetSeqs(namespace: string, epoch: number, atSeq: number, paths: string[]): Promise<AssetSeqs> {
+    await this.ensureEpoch(namespace);
+    return assetSeqs(this.store, epoch, atSeq, paths);
+  }
+
+  /** The content of `path` as of `seq`, for `/_s/<epoch>-<seq>/<path>`. */
+  async siteSnapshot(namespace: string, epoch: number, seq: number, path: string): Promise<SnapshotFile> {
+    await this.ensureEpoch(namespace);
+    return snapshotFile(this.store, epoch, seq, path);
   }
 
   /**

@@ -3,20 +3,27 @@
 
 import { authenticate, CALLER_HEADER, errorResponse, NAMESPACE_HEADER, offeredProtocols, PROTOCOL } from "./auth";
 import { controlPlane } from "./control-do";
+import { isNamespaceName } from "./namespace-name";
+import { serveSite } from "./site/serve";
+import { siteTarget } from "./site/route";
 
 export { ControlDO } from "./control-do";
 export { NamespaceDO } from "./namespace-do";
-
-/** Namespace names: lowercase letters, digits and `-`, 1 to 63 characters. */
-const NAMESPACE_NAME = /^[a-z0-9-]{1,63}$/;
 
 const INFO_ROUTE = /^\/v1\/ns\/([^/]+)\/_info$/;
 const SOCKET_ROUTE = /^\/v1\/ns\/([^/]+)\/ws$/;
 const BUMP_EPOCH_ROUTE = /^\/v1\/ns\/([^/]+)\/_admin\/bump-epoch$/;
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
+
+    // Public, read-only sites: `<ns>.<SITE_DOMAIN>` for every path, or
+    // `/site/<ns>/...` on this host (src/site/route.ts).
+    const site = siteTarget(url, env.SITE_DOMAIN);
+    if (site !== undefined) {
+      return serveSite(request, env, ctx, site);
+    }
 
     if (request.method === "GET" && url.pathname === "/health") {
       return json({ ok: true });
@@ -42,7 +49,7 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function namespaceInfo(env: Env, namespace: string): Promise<Response> {
-  if (!NAMESPACE_NAME.test(namespace)) {
+  if (!isNamespaceName(namespace)) {
     return invalidNamespace();
   }
   const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
@@ -56,7 +63,7 @@ async function namespaceInfo(env: Env, namespace: string): Promise<Response> {
  * client header can claim an identity.
  */
 async function openSocket(request: Request, env: Env, namespace: string): Promise<Response> {
-  if (!NAMESPACE_NAME.test(namespace)) {
+  if (!isNamespaceName(namespace)) {
     return invalidNamespace();
   }
   // The caller header is only ever set by this Worker.
@@ -95,7 +102,7 @@ async function openSocket(request: Request, env: Env, namespace: string): Promis
  * adopts the new epoch before the response is sent.
  */
 async function bumpEpoch(request: Request, env: Env, namespace: string): Promise<Response> {
-  if (!NAMESPACE_NAME.test(namespace)) {
+  if (!isNamespaceName(namespace)) {
     return invalidNamespace();
   }
   const auth = await authenticate(request.headers, env, namespace);

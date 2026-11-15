@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Follia deck</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="logo.svg">
+  <script src="/_follia/follia.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="brand">
+    <img src="logo.svg" alt="" width="48" height="48">
+    <h1>Files for agents</h1>
+  </header>
+
+  <section class="slide">
+    <h2>Nobody overwrites anybody</h2>
+    <p>Every write states the version it was based on. A stale write fails with a diff.</p>
+  </section>
+
+  <section class="slide">
+    <h2>Prices</h2>
+    <p>Read from <code>data/prices.json</code> at this page's commit with <code>follia.fetch()</code>:</p>
+    <ul id="prices"><li>loading…</li></ul>
+    <p class="seq">Page seq: <span id="seq"></span></p>
+  </section>
+
+  <section class="slide">
+    <h2>Changes</h2>
+    <ul id="changes">
+<!-- gate:start -->
+<!-- gate:end -->
+    </ul>
+  </section>
+
+  <footer><a href="/nowhere">A link to a missing page (shows 404.html)</a></footer>
+</body>
+</html>

@@ -242,15 +242,19 @@ export class NamespaceStore {
   }
 
   /**
-   * The newest version of a path committed at or before `atSeq`: its
-   * content hash is null for a tombstone. Undefined when the path did not
+   * The newest version of a path committed at or before `atSeq`, with the
+   * seq of the commit that produced it: its content hash is null for a
+   * tombstone. Undefined when the path did not
    * exist yet. Versions grow with commit seqs, so the newest version is the
    * one with the highest seq.
    */
-  versionAtSeq(path: string, atSeq: number): { version: number; content_hash: string | null } | undefined {
+  versionAtSeq(
+    path: string,
+    atSeq: number,
+  ): { version: number; content_hash: string | null; commit_seq: number } | undefined {
     const rows = this.sql
-      .exec<{ version: number; content_hash: string | null }>(
-        `SELECT version, content_hash FROM file_versions
+      .exec<{ version: number; content_hash: string | null; commit_seq: number }>(
+        `SELECT version, content_hash, commit_seq FROM file_versions
           WHERE path = ? AND commit_seq <= ?
           ORDER BY version DESC LIMIT 1`,
         path,

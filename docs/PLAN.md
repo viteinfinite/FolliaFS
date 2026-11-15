@@ -108,6 +108,13 @@ R2 snapshots by content hash, MCP wrapper, git export, nightly backups to non-Cl
 - A path may be touched by at most one op per commit.
 - CLI read set: reads and listed folders since the last commit are attached to the next commit; cleared after a successful commit and after a conflict (decided after CP4).
 - Commits require an `idempotency_key`; the payload hash is computed in Rust over the parsed commit.
+- Web serving (CP6) lives in `worker/src/site/`: the Worker routes, rewrites and caches; the Durable Object answers three read-only RPCs (`siteFile` with a list of candidate paths so index files, the `/dir` → `/dir/` redirect and `404.html` cost one call; `siteAssetSeqs` batched per page, read from history at the page's head seq; `siteSnapshot`). An uncached page costs two Durable Object calls.
+- Sites: host mode `<ns>.<SITE_DOMAIN>` (`SITE_DOMAIN` in wrangler `vars`), path mode `/site/<ns>/…` for development. Every generated URL is prefixed with the site base (`""` or `/site/<ns>`); `_s/` and `_follia/` at the root of a site are reserved for the Worker and shadow namespace files with those names.
+- The import map maps `"/"` to the page's snapshot and also maps `<base>/_s/` and `<base>/_follia/` to themselves: import-map prefixes match resolved URLs, so without them a relative import inside a snapshot module would be remapped twice. In path mode `<base>/` maps to the snapshot too.
+- `iframe[src]` is not rewritten (a framed page should stay live, and snapshot HTML is served as stored). Snapshot HTML is served raw.
+- CSS at its normal URL is rewritten at the head seq, so its ETag uses the head seq (not the file seq). A stylesheet or module served from `/_s/<epoch>-<seq>/` loads its own references from that same snapshot: an asset changed after the stylesheet last changed is not picked up until the stylesheet changes (inherent to per-asset snapshot URLs; revisit if it bites).
+- Below the history floor, a snapshot is still served when the file provably did not change between its seq and the floor (so an asset unchanged for longer than the history window keeps working at the URL pages link to); otherwise `410`.
+- Workers Cache keys: `https://cache.follia.internal/<ns>/<host|path>/<page|_s>/<path>?r=<rewriter version>`; only 200 responses are stored; the base mode is part of the key because rewritten bytes differ. 404s (including `404.html`) are not cached.
 
 ## Open questions
 

@@ -59,6 +59,27 @@ It shows a human edit winning over a stale agent edit (the agent gets a conflict
 
 `scripts/build-wasm.sh` compiles `crates/follia-wasm` and writes the wasm-bindgen output to `worker/src/wasm/pkg/` (generated, not committed). `wasm-opt` is not part of the build yet. After changing `wrangler.jsonc`, run `pnpm types` to regenerate `worker-configuration.d.ts`.
 
+## Website
+
+Every namespace is also a public, read-only website (no token), served from its Durable Object behind the Workers Cache (spec "Web serving"). With `pnpm dev` running, seed the demo deck from `examples/deck/` and open it:
+
+```sh
+scripts/seed-deck.sh
+open http://demo.localhost:8787/deck/              # host mode: <ns>.<SITE_DOMAIN>
+open http://localhost:8787/site/demo/deck/         # path mode, for browsers that don't resolve *.localhost (Safari)
+```
+
+- **Routing.** A request to `<ns>.<SITE_DOMAIN>` (`SITE_DOMAIN` is a `vars` entry in `worker/wrangler.jsonc`, `localhost` in development) is a site request for every path; other hosts keep the API routes, plus `/site/<ns>/...` (path mode). Directories serve `index.html` (`/deck` redirects to `/deck/`), a missing file serves `404.html` with status 404 when it exists, and `.follia/` is never served.
+- **Pages** are served at their normal URL with `Cache-Control: public, max-age=3, stale-while-revalidate=10` and an `ETag` (epoch, head seq, content hash, rewriter version); `If-None-Match` gets a 304. A commit is visible within about 3 s.
+- **Snapshot links.** In HTML, asset URLs (`src`, `srcset`, stylesheet/preload/icon `link[href]`, `poster`, `object[data]`, SVG `href`) are rewritten to `/_s/<epoch>-<seq>/<path>`, where `seq` is the commit that last changed that asset, so unchanged assets keep their URL. Snapshot URLs are cached for a year (`immutable`); from another epoch or past the head they are `404 no-store`, below the history floor `410 no-store`. Each page gets `<meta name="follia-seq" content="<epoch>-<seq>">` and an import map sending root-absolute module imports to its snapshot. Root-absolute `url()` and `@import` in CSS point into the stylesheet's snapshot. Links (`a[href]`), forms and canonical links are never rewritten, so root-absolute links leave the site in path mode.
+- **`follia.fetch()`.** Include `<script src="/_follia/follia.js"></script>`, then `follia.fetch("/data/prices.json")` reads the file at the page's commit (and reloads the page on 410).
+
+**Gate demo** (Phase 0): two CLI agent sessions and a scripted UI writer (`scripts/gate-ui-writer.mjs`) add lines to `deck/index.html` and keys to `data/prices.json` at the same time, retrying on conflicts; the script then checks that no update was lost. Run it after seeding, with the deck open in a browser:
+
+```sh
+scripts/gate-demo.sh          # ROUNDS=8 for a longer run
+```
+
 ## CLI
 
 `follia` reads, lists and commits against a namespace. It is built for shell agents (Claude Code, Codex) as much as for people: every command prints one JSON document on stdout, multi-line text goes on stdin, and a conflict exits with code 3 and a diff.
