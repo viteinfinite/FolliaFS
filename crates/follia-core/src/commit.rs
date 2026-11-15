@@ -1,0 +1,916 @@
+//! Commit evaluation: the all-or-nothing core of Follia (contract points 2–4
+//! and 12, plus the per-commit limits).
+//!
+//! The caller loads the relevant rows from storage into a [`StateView`],
+//! calls [`evaluate_commit`], and writes the returned [`CommitPlan`] in the
+//! same transaction. Nothing here touches storage.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::edit::str_replace;
+use crate::error::{ConflictInfo, FolderSeqKind, FolliaError};
+use crate::hash::content_hash;
+use crate::json_patch::apply_json_patch;
+use crate::model::{Caller, Expect, FileState, FolderPrecondition, Kind, Op, ReadPrecondition};
+use crate::path::{is_reserved, is_under, normalize_path, normalize_prefix};
+use crate::preconditions::{check_expect, check_folder, content_seq, one_seq_required};
+use crate::regex_edit::regex_replace;
+
+/// A commit request: operations plus the read set it relied on.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CommitInput {
+    pub ops: Vec<Op>,
+    #[serde(default)]
+    pub reads: Vec<ReadPrecondition>,
+    #[serde(default)]
+    pub folders: Vec<FolderPrecondition>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The slice of storage a commit needs, loaded by the caller beforehand.
+///
+/// `files` holds, keyed by normalized path and tombstones included:
+/// - every row for paths touched or read;
+/// - every row under folder-precondition and `move_dir` prefixes;
+/// - for each touched path, the rows of all its ancestors (for `a/b/c.md`:
+///   `a` and `a/b`) and the rows under `path + "/"` (a range scan), so that a
+///   path is never both a live file and a folder.
+///
+/// `contents` holds the current content of live files that ops transform
+/// (edit, regex, patch, move and move_dir sources).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StateView {
+    pub files: BTreeMap<String, FileState>,
+    pub contents: BTreeMap<String, String>,
+}
+
+impl StateView {
+    /// All rows under a normalized prefix, in path order (a range scan).
+    pub fn entries_under<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a FileState)> + 'a {
+        self.files
+            .range(prefix.to_string()..)
+            .take_while(move |(path, _)| is_under(path, prefix))
+    }
+
+    /// True when the path has a live (non-tombstone) row.
+    pub fn is_live(&self, path: &str) -> bool {
+        self.files.get(path).is_some_and(FileState::is_live)
+    }
+
+    fn rows_under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a FileState> + 'a {
+        self.entries_under(prefix).map(|(_, row)| row)
+    }
+}
+
+/// Per-commit limits ("Concepts and data model" → limits; "Architecture" →
+/// limits enforced per commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_ops: usize,
+    pub max_file_bytes: usize,
+    pub max_commit_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_ops: 500,
+            max_file_bytes: 4 * 1024 * 1024,
+            max_commit_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// What storage must write for one path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub new_version: u64,
+    pub kind: ChangeKind,
+}
+
+/// New content for a path, or a tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChangeKind {
+    /// `created` is true when the path was missing or a tombstone, so storage
+    /// sets `created_seq` to this commit's seq.
+    Upsert {
+        content: String,
+        content_hash: String,
+        created: bool,
+    },
+    Tombstone,
+}
+
+/// The validated result of a commit, in op order.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommitPlan {
+    pub changes: Vec<FileChange>,
+}
+
+/// An op after structural validation: normalized paths, `expect` present
+/// where required, `move_dir` expanded.
+enum CheckedOp<'a> {
+    Write {
+        path: String,
+        content: &'a str,
+        expect: Expect,
+    },
+    Edit {
+        path: String,
+        old: &'a str,
+        new: &'a str,
+        expect: Expect,
+    },
+    RegexReplace {
+        path: String,
+        pattern: &'a str,
+        replacement: &'a str,
+        expect: Option<Expect>,
+        expect_matches: Option<usize>,
+    },
+    Patch {
+        path: String,
+        ops: &'a Value,
+        expect: Expect,
+    },
+    Delete {
+        path: String,
+        expect: Expect,
+    },
+    Move {
+        from: String,
+        to: String,
+        expect_from: Expect,
+        expect_to: Expect,
+    },
+    MoveDir {
+        from_prefix: String,
+        expect_content_seq: u64,
+        moves: Vec<(String, String)>,
+    },
+}
+
+impl CheckedOp<'_> {
+    /// Every path this op writes to (sources of moves included).
+    fn touched_paths(&self) -> Vec<&str> {
+        match self {
+            CheckedOp::Write { path, .. }
+            | CheckedOp::Edit { path, .. }
+            | CheckedOp::RegexReplace { path, .. }
+            | CheckedOp::Patch { path, .. }
+            | CheckedOp::Delete { path, .. } => vec![path],
+            CheckedOp::Move { from, to, .. } => vec![from, to],
+            CheckedOp::MoveDir { moves, .. } => moves
+                .iter()
+                .flat_map(|(from, to)| [from.as_str(), to.as_str()])
+                .collect(),
+        }
+    }
+}
+
+/// Normalized read set of a commit.
+struct CheckedInput<'a> {
+    ops: Vec<CheckedOp<'a>>,
+    reads: Vec<(String, Expect)>,
+    folders: Vec<FolderPrecondition>,
+}
+
+/// Evaluates a commit against the loaded state and returns the changes to
+/// write, or the first failure. All or nothing: any error means nothing is
+/// written.
+///
+/// Order (first failure wins): (a) structural validation — paths, op count,
+/// one op per path, `expect` present (contract point 2), `.follia/` admin-only;
+/// (b) read preconditions and (c) folder preconditions (contract point 3);
+/// (d) ops in order — `expect` check (contract points 2 and 4), then the
+/// transformation, then size limits. Every change bumps the path's version,
+/// tombstones included, so a recreate continues the sequence (contract point 4).
+pub fn evaluate_commit(
+    input: &CommitInput,
+    state: &StateView,
+    caller: &Caller,
+    limits: &Limits,
+) -> Result<CommitPlan, FolliaError> {
+    let checked = validate_structure(input, state, caller, limits)?;
+
+    for (path, expected) in &checked.reads {
+        check_expect(path, expected, state.files.get(path))?;
+    }
+    for folder in &checked.folders {
+        check_folder(folder, state.rows_under(&folder.prefix))?;
+    }
+
+    let mut plan = PlanBuilder::new(limits, state);
+    for op in &checked.ops {
+        apply_op(op, state, &mut plan)?;
+    }
+    Ok(plan.finish())
+}
+
+// ---------------------------------------------------------------------------
+// (a) Structural validation
+// ---------------------------------------------------------------------------
+
+fn validate_structure<'a>(
+    input: &'a CommitInput,
+    state: &StateView,
+    caller: &Caller,
+    limits: &Limits,
+) -> Result<CheckedInput<'a>, FolliaError> {
+    if input.ops.is_empty() {
+        return Err(FolliaError::invalid("commit has no operations"));
+    }
+    if input.ops.len() > limits.max_ops {
+        return Err(FolliaError::too_large(format!(
+            "commit has {} operations; the limit is {}",
+            input.ops.len(),
+            limits.max_ops
+        )));
+    }
+
+    let mut ops = Vec::with_capacity(input.ops.len());
+    let mut touched = BTreeSet::new();
+    for op in &input.ops {
+        let checked = check_op(op, state, caller)?;
+        for path in checked.touched_paths() {
+            if is_reserved(path) && !caller.admin {
+                return Err(FolliaError::forbidden(format!(
+                    "{path} is under .follia/, which only admins can change"
+                )));
+            }
+            if !touched.insert(path.to_string()) {
+                return Err(FolliaError::invalid(format!(
+                    "{path} is touched by more than one operation in this commit"
+                )));
+            }
+        }
+        ops.push(checked);
+    }
+
+    let mut reads = Vec::with_capacity(input.reads.len());
+    for read in &input.reads {
+        reads.push((normalize_path(&read.path)?, read.version));
+    }
+
+    let mut folders = Vec::with_capacity(input.folders.len());
+    for folder in &input.folders {
+        if folder.membership_seq.is_some() == folder.content_seq.is_some() {
+            return Err(one_seq_required(&folder.prefix));
+        }
+        folders.push(FolderPrecondition {
+            prefix: normalize_prefix(&folder.prefix)?,
+            membership_seq: folder.membership_seq,
+            content_seq: folder.content_seq,
+        });
+    }
+
+    Ok(CheckedInput {
+        ops,
+        reads,
+        folders,
+    })
+}
+
+fn check_op<'a>(
+    op: &'a Op,
+    state: &StateView,
+    caller: &Caller,
+) -> Result<CheckedOp<'a>, FolliaError> {
+    let checked = match op {
+        Op::Write {
+            path,
+            content,
+            expect,
+        } => CheckedOp::Write {
+            path: normalize_path(path)?,
+            content,
+            expect: require_expect("write", path, *expect)?,
+        },
+        Op::Edit {
+            path,
+            old,
+            new,
+            expect,
+        } => CheckedOp::Edit {
+            path: normalize_path(path)?,
+            old,
+            new,
+            expect: require_expect("edit", path, *expect)?,
+        },
+        Op::RegexReplace {
+            path,
+            pattern,
+            replacement,
+            expect,
+            expect_matches,
+            unchecked,
+        } => CheckedOp::RegexReplace {
+            path: normalize_path(path)?,
+            pattern,
+            replacement,
+            expect: regex_expect(path, *expect, *unchecked, caller)?,
+            expect_matches: *expect_matches,
+        },
+        Op::Patch { path, ops, expect } => CheckedOp::Patch {
+            path: normalize_path(path)?,
+            ops,
+            expect: require_expect("patch", path, *expect)?,
+        },
+        Op::Delete { path, expect } => {
+            let expect = require_expect("delete", path, *expect)?;
+            if expect == Expect::Absent {
+                return Err(FolliaError::invalid(format!(
+                    "delete of {path}: nothing to delete when expect is \"absent\""
+                )));
+            }
+            CheckedOp::Delete {
+                path: normalize_path(path)?,
+                expect,
+            }
+        }
+        Op::Move {
+            from,
+            to,
+            expect_from,
+            expect_to,
+        } => {
+            let expect_from = require_expect("move", from, *expect_from)?;
+            let expect_to = require_expect("move", to, *expect_to)?;
+            if expect_from == Expect::Absent {
+                return Err(FolliaError::invalid(format!(
+                    "move of {from}: nothing to move when expect_from is \"absent\""
+                )));
+            }
+            CheckedOp::Move {
+                from: normalize_path(from)?,
+                to: normalize_path(to)?,
+                expect_from,
+                expect_to,
+            }
+        }
+        Op::MoveDir {
+            from_prefix,
+            to_prefix,
+            expect_content_seq,
+        } => check_move_dir(from_prefix, to_prefix, *expect_content_seq, state)?,
+    };
+    Ok(checked)
+}
+
+/// Contract point 2: every write op carries `expect`.
+fn require_expect(op: &str, path: &str, expect: Option<Expect>) -> Result<Expect, FolliaError> {
+    expect.ok_or_else(|| {
+        FolliaError::invalid(format!(
+            "{op} on {path} has no `expect`; pass the version you read, or \"absent\" to create"
+        ))
+    })
+}
+
+/// Contract point 2: `regex_replace` may skip `expect` only when a non-agent
+/// caller explicitly opts out with `unchecked: true`.
+fn regex_expect(
+    path: &str,
+    expect: Option<Expect>,
+    unchecked: bool,
+    caller: &Caller,
+) -> Result<Option<Expect>, FolliaError> {
+    if unchecked && caller.kind == Kind::Agent {
+        return Err(FolliaError::forbidden(format!(
+            "regex_replace on {path}: agents cannot use `unchecked`"
+        )));
+    }
+    if unchecked {
+        return Ok(expect);
+    }
+    require_expect("regex_replace", path, expect).map(Some)
+}
+
+/// Contract point 12: a directory move expands to per-file moves of every
+/// live file under `from_prefix`.
+fn check_move_dir<'a>(
+    from_prefix: &str,
+    to_prefix: &str,
+    expect_content_seq: u64,
+    state: &StateView,
+) -> Result<CheckedOp<'a>, FolliaError> {
+    let from_prefix = normalize_prefix(from_prefix)?;
+    let to_prefix = normalize_prefix(to_prefix)?;
+    if from_prefix.is_empty() {
+        return Err(FolliaError::invalid("move_dir cannot move the root prefix"));
+    }
+    if is_under(&to_prefix, &from_prefix) {
+        return Err(FolliaError::invalid(format!(
+            "move_dir: {to_prefix:?} is inside {from_prefix:?}"
+        )));
+    }
+
+    let mut moves = Vec::new();
+    for (path, row) in state.entries_under(&from_prefix) {
+        if !row.is_live() {
+            continue;
+        }
+        let rest = &path[from_prefix.len()..];
+        let destination = normalize_path(&format!("{to_prefix}{rest}"))?;
+        moves.push((path.clone(), destination));
+    }
+    Ok(CheckedOp::MoveDir {
+        from_prefix,
+        expect_content_seq,
+        moves,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// (d) Applying ops
+// ---------------------------------------------------------------------------
+
+fn apply_op(op: &CheckedOp, state: &StateView, plan: &mut PlanBuilder) -> Result<(), FolliaError> {
+    match op {
+        CheckedOp::Write {
+            path,
+            content,
+            expect,
+        } => {
+            let current = state.files.get(path);
+            check_expect(path, expect, current)?;
+            plan.upsert(path, content.to_string(), current, true)
+        }
+        CheckedOp::Edit {
+            path,
+            old,
+            new,
+            expect,
+        } => {
+            let current = state.files.get(path);
+            check_expect(path, expect, current)?;
+            let content = live_content(state, path)?;
+            let updated = str_replace(content, old, new).map_err(|err| with_path(err, path))?;
+            plan.upsert(path, updated, current, true)
+        }
+        CheckedOp::RegexReplace {
+            path,
+            pattern,
+            replacement,
+            expect,
+            expect_matches,
+        } => {
+            let current = state.files.get(path);
+            if let Some(expect) = expect {
+                check_expect(path, expect, current)?;
+            }
+            let content = live_content(state, path)?;
+            let (updated, _) = regex_replace(content, pattern, replacement, *expect_matches)
+                .map_err(|err| with_path(err, path))?;
+            plan.upsert(path, updated, current, true)
+        }
+        CheckedOp::Patch { path, ops, expect } => {
+            let current = state.files.get(path);
+            check_expect(path, expect, current)?;
+            let content = live_content(state, path)?;
+            let updated = apply_json_patch(path, content, ops)?;
+            plan.upsert(path, updated, current, true)
+        }
+        CheckedOp::Delete { path, expect } => {
+            let current = state.files.get(path);
+            check_expect(path, expect, current)?;
+            plan.tombstone(path, current);
+            Ok(())
+        }
+        CheckedOp::Move {
+            from,
+            to,
+            expect_from,
+            expect_to,
+        } => {
+            let source = state.files.get(from);
+            let target = state.files.get(to);
+            check_expect(from, expect_from, source)?;
+            check_expect(to, expect_to, target)?;
+            move_file(state, plan, from, to)
+        }
+        CheckedOp::MoveDir {
+            from_prefix,
+            expect_content_seq,
+            moves,
+        } => {
+            let current_seq = content_seq(state.rows_under(from_prefix));
+            if current_seq > *expect_content_seq {
+                return Err(FolliaError::Conflict(ConflictInfo::Folder {
+                    prefix: from_prefix.clone(),
+                    kind: FolderSeqKind::Content,
+                    expected_seq: *expect_content_seq,
+                    current_seq,
+                }));
+            }
+            if moves.is_empty() {
+                return Err(FolliaError::NotFound {
+                    path: from_prefix.clone(),
+                });
+            }
+            for (from, to) in moves {
+                check_expect(to, &Expect::Absent, state.files.get(to))?;
+                move_file(state, plan, from, to)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Tombstones `from` and writes its content at `to`. Preconditions on both
+/// paths must already have passed.
+fn move_file(
+    state: &StateView,
+    plan: &mut PlanBuilder,
+    from: &str,
+    to: &str,
+) -> Result<(), FolliaError> {
+    let content = live_content(state, from)?.to_string();
+    plan.tombstone(from, state.files.get(from));
+    plan.upsert(to, content, state.files.get(to), false)
+}
+
+/// The content of a live file, or `not_found` when the path is missing or a
+/// tombstone. A live file without content in the view is a caller bug.
+fn live_content<'a>(state: &'a StateView, path: &str) -> Result<&'a str, FolliaError> {
+    let is_live = state.files.get(path).is_some_and(FileState::is_live);
+    if !is_live {
+        return Err(FolliaError::NotFound {
+            path: path.to_string(),
+        });
+    }
+    state
+        .contents
+        .get(path)
+        .map(String::as_str)
+        .ok_or_else(|| FolliaError::invalid(format!("state view missing content for {path}")))
+}
+
+/// Fills in the path of a `match_count` error raised by an edit helper.
+fn with_path(err: FolliaError, path: &str) -> FolliaError {
+    match err {
+        FolliaError::MatchCount {
+            expected, found, ..
+        } => FolliaError::MatchCount {
+            path: path.to_string(),
+            expected,
+            found,
+        },
+        other => other,
+    }
+}
+
+/// Collects changes and enforces the per-file and per-commit size limits,
+/// and that no path is both a live file and a folder.
+struct PlanBuilder<'a> {
+    limits: &'a Limits,
+    state: &'a StateView,
+    changes: Vec<FileChange>,
+    new_content_bytes: usize,
+    /// Paths changed by earlier ops of this commit: true when made live,
+    /// false when tombstoned. Consulted before `state`.
+    overlay: BTreeMap<String, bool>,
+}
+
+impl<'a> PlanBuilder<'a> {
+    fn new(limits: &'a Limits, state: &'a StateView) -> Self {
+        PlanBuilder {
+            limits,
+            state,
+            changes: Vec::new(),
+            new_content_bytes: 0,
+            overlay: BTreeMap::new(),
+        }
+    }
+
+    /// Whether a path is live after the ops applied so far.
+    fn is_live(&self, path: &str) -> bool {
+        match self.overlay.get(path) {
+            Some(live) => *live,
+            None => self.state.is_live(path),
+        }
+    }
+
+    /// A new file must not sit under a live file, nor over a folder that
+    /// still holds live files.
+    fn check_no_collision(&self, path: &str) -> Result<(), FolliaError> {
+        for (slash, _) in path.match_indices('/') {
+            let ancestor = &path[..slash];
+            if self.is_live(ancestor) {
+                return Err(path_collision(path, ancestor));
+            }
+        }
+
+        let folder = format!("{path}/");
+        let in_state = self.state.entries_under(&folder).map(|(p, _)| p);
+        let in_overlay = self
+            .overlay
+            .range(folder.clone()..)
+            .take_while(|(p, _)| is_under(p, &folder))
+            .map(|(p, _)| p);
+        for descendant in in_state.chain(in_overlay) {
+            if self.is_live(descendant) {
+                return Err(path_collision(path, descendant));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds new content for `path`. `counts_as_new` is false for moves,
+    /// whose content is already stored and deduplicated by hash.
+    fn upsert(
+        &mut self,
+        path: &str,
+        content: String,
+        current: Option<&FileState>,
+        counts_as_new: bool,
+    ) -> Result<(), FolliaError> {
+        if content.len() > self.limits.max_file_bytes {
+            return Err(FolliaError::too_large(format!(
+                "{path} would be {} bytes; the limit is {}",
+                content.len(),
+                self.limits.max_file_bytes
+            )));
+        }
+        if counts_as_new {
+            self.new_content_bytes += content.len();
+            if self.new_content_bytes > self.limits.max_commit_bytes {
+                return Err(FolliaError::too_large(format!(
+                    "commit content exceeds {} bytes",
+                    self.limits.max_commit_bytes
+                )));
+            }
+        }
+        let created = !current.is_some_and(FileState::is_live);
+        if created {
+            self.check_no_collision(path)?;
+        }
+        self.overlay.insert(path.to_string(), true);
+        self.changes.push(FileChange {
+            path: path.to_string(),
+            new_version: next_version(current),
+            kind: ChangeKind::Upsert {
+                content_hash: content_hash(&content),
+                content,
+                created,
+            },
+        });
+        Ok(())
+    }
+
+    fn tombstone(&mut self, path: &str, current: Option<&FileState>) {
+        self.overlay.insert(path.to_string(), false);
+        self.changes.push(FileChange {
+            path: path.to_string(),
+            new_version: next_version(current),
+            kind: ChangeKind::Tombstone,
+        });
+    }
+
+    fn finish(self) -> CommitPlan {
+        CommitPlan {
+            changes: self.changes,
+        }
+    }
+}
+
+fn path_collision(path: &str, existing: &str) -> FolliaError {
+    FolliaError::Conflict(ConflictInfo::PathCollision {
+        path: path.to_string(),
+        existing: existing.to_string(),
+    })
+}
+
+/// Contract point 4: versions never reset, tombstones included.
+fn next_version(current: Option<&FileState>) -> u64 {
+    current.map_or(1, |row| row.version + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn human() -> Caller {
+        Caller {
+            identity: "ui".into(),
+            kind: Kind::Human,
+            admin: false,
+        }
+    }
+
+    fn live(version: u64, seq: u64) -> FileState {
+        FileState {
+            version,
+            deleted: false,
+            content_hash: String::new(),
+            commit_seq: seq,
+            created_seq: seq,
+        }
+    }
+
+    fn state_with(path: &str, row: FileState, content: &str) -> StateView {
+        let mut state = StateView::default();
+        state.files.insert(path.into(), row);
+        state.contents.insert(path.into(), content.into());
+        state
+    }
+
+    fn run(ops: Vec<Op>, state: &StateView) -> Result<CommitPlan, FolliaError> {
+        let input = CommitInput {
+            ops,
+            ..CommitInput::default()
+        };
+        evaluate_commit(&input, state, &human(), &Limits::default())
+    }
+
+    #[test]
+    fn entries_under_is_a_prefix_range() {
+        let mut state = StateView::default();
+        for path in ["a/1", "a/2", "a0", "b/1", "a"] {
+            state.files.insert(path.into(), live(1, 1));
+        }
+        let paths: Vec<_> = state.entries_under("a/").map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["a/1", "a/2"]);
+        assert_eq!(state.entries_under("").count(), 5);
+    }
+
+    #[test]
+    fn empty_commit_is_invalid() {
+        assert_eq!(
+            run(vec![], &StateView::default()).unwrap_err().code(),
+            "invalid"
+        );
+    }
+
+    #[test]
+    fn edit_bumps_version_and_hashes() {
+        let state = state_with("a.md", live(5, 3), "hello world\n");
+        let plan = run(
+            vec![Op::Edit {
+                path: "a.md".into(),
+                old: "world".into(),
+                new: "there".into(),
+                expect: Some(Expect::Version(5)),
+            }],
+            &state,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.changes,
+            vec![FileChange {
+                path: "a.md".into(),
+                new_version: 6,
+                kind: ChangeKind::Upsert {
+                    content: "hello there\n".into(),
+                    content_hash: content_hash("hello there\n"),
+                    created: false,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn edit_on_missing_file_is_not_found() {
+        let err = run(
+            vec![Op::Edit {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: "y".into(),
+                expect: Some(Expect::Absent),
+            }],
+            &StateView::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            FolliaError::NotFound {
+                path: "a.md".into()
+            }
+        );
+    }
+
+    #[test]
+    fn missing_content_in_view_is_reported() {
+        let mut state = StateView::default();
+        state.files.insert("a.md".into(), live(1, 1));
+        let err = run(
+            vec![Op::Edit {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: "y".into(),
+                expect: Some(Expect::Version(1)),
+            }],
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid");
+        assert!(err
+            .to_string()
+            .contains("state view missing content for a.md"));
+    }
+
+    #[test]
+    fn delete_with_absent_is_invalid() {
+        let err = run(
+            vec![Op::Delete {
+                path: "a.md".into(),
+                expect: Some(Expect::Absent),
+            }],
+            &StateView::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid");
+    }
+
+    #[test]
+    fn paths_are_normalized_in_the_plan() {
+        let plan = run(
+            vec![Op::Write {
+                path: "cafe\u{301}.md".into(),
+                content: "x".into(),
+                expect: Some(Expect::Absent),
+            }],
+            &StateView::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.changes[0].path, "caf\u{e9}.md");
+    }
+
+    #[test]
+    fn move_dir_into_itself_is_invalid() {
+        let err = run(
+            vec![Op::MoveDir {
+                from_prefix: "a/".into(),
+                to_prefix: "a/b/".into(),
+                expect_content_seq: 0,
+            }],
+            &StateView::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid");
+    }
+
+    #[test]
+    fn move_dir_of_empty_folder_is_not_found() {
+        let err = run(
+            vec![Op::MoveDir {
+                from_prefix: "a/".into(),
+                to_prefix: "b/".into(),
+                expect_content_seq: 0,
+            }],
+            &StateView::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err, FolliaError::NotFound { path: "a/".into() });
+    }
+
+    #[test]
+    fn move_dir_with_stale_content_seq_conflicts() {
+        let state = state_with("a/x", live(1, 7), "x");
+        let err = run(
+            vec![Op::MoveDir {
+                from_prefix: "a".into(),
+                to_prefix: "b".into(),
+                expect_content_seq: 6,
+            }],
+            &state,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            FolliaError::Conflict(ConflictInfo::Folder {
+                kind: FolderSeqKind::Content,
+                current_seq: 7,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn commit_byte_limit_counts_all_new_content() {
+        let limits = Limits {
+            max_ops: 500,
+            max_file_bytes: 10,
+            max_commit_bytes: 15,
+        };
+        let write = |path: &str| Op::Write {
+            path: path.into(),
+            content: "12345678".into(),
+            expect: Some(Expect::Absent),
+        };
+        let input = CommitInput {
+            ops: vec![write("a"), write("b")],
+            ..CommitInput::default()
+        };
+        let err = evaluate_commit(&input, &StateView::default(), &human(), &limits).unwrap_err();
+        assert_eq!(err.code(), "too_large");
+    }
+}

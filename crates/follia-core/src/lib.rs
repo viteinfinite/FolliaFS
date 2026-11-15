@@ -1,0 +1,33 @@
+//! Follia's core: pure, I/O-free functions that hold all of Follia's
+//! correctness logic (paths, hashing, edits, regex, JSON Patch, diffs,
+//! preconditions and commit evaluation).
+//!
+//! Nothing in this crate touches a file system, clock, random source or
+//! network, so the same code runs natively and as WASM inside the writer.
+
+pub mod commit;
+pub mod diff;
+pub mod edit;
+pub mod error;
+pub mod hash;
+pub mod json_patch;
+pub mod model;
+pub mod path;
+pub mod preconditions;
+pub mod regex_edit;
+
+pub use commit::{
+    evaluate_commit, ChangeKind, CommitInput, CommitPlan, FileChange, Limits, StateView,
+};
+pub use diff::unified_diff;
+pub use edit::str_replace;
+pub use error::{ConflictInfo, CurrentState, FolderSeqKind, FolliaError};
+pub use hash::content_hash;
+pub use json_patch::apply_json_patch;
+pub use model::{Caller, Expect, FileState, FolderPrecondition, Kind, Op, ReadPrecondition};
+pub use path::{is_reserved, is_under, normalize_path, normalize_prefix};
+pub use preconditions::{check_expect, check_folder, content_seq, membership_seq};
+pub use regex_edit::regex_replace;
+
+/// Version of this crate, reported by the writer's `_info` route.
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
