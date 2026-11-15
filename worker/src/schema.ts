@@ -82,8 +82,26 @@ function createCoreTables(sql: SqlStorage): void {
   );
 }
 
+/**
+ * Version 2: open WebSocket connections. A socket's attachment holds only its
+ * `conn_id`; the caller it authenticated as lives here, so it survives
+ * hibernation (spec "Architecture" → state that survives hibernation).
+ */
+function createConnections(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE connections (
+      conn_id TEXT PRIMARY KEY,
+      identity TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      admin INTEGER NOT NULL,
+      access TEXT NOT NULL,
+      opened_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID
+  `);
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
-const MIGRATIONS: Migration[] = [createCoreTables];
+const MIGRATIONS: Migration[] = [createCoreTables, createConnections];
 
 /** The schema version a fully migrated namespace is at. */
 export const SCHEMA_VERSION = MIGRATIONS.length;

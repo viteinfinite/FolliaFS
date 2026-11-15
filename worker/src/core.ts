@@ -10,9 +10,12 @@ import {
   __wbg_reset_state,
   content_hash,
   core_version,
+  decode_blob,
+  encode_blob,
   evaluate_commit,
   initSync,
   normalize_path,
+  normalize_prefix,
   unified_diff,
 } from "./wasm/pkg/follia_wasm.js";
 import type {
@@ -22,6 +25,7 @@ import type {
   CoreResult,
   Limits,
   StateView,
+  UncheckedCommitInput,
 } from "./types";
 
 type InstanceState = "not_loaded" | "ready" | "trapped";
@@ -68,9 +72,39 @@ export function normalizePath(raw: string): CoreResult<string> {
   return parseResult(callCore(() => normalize_path(raw)));
 }
 
+/** Normalizes a folder prefix: it ends in "/", and the root prefix is "". */
+export function normalizePrefix(raw: string): CoreResult<string> {
+  return parseResult(callCore(() => normalize_prefix(raw)));
+}
+
+/** Blob bytes as stored in the `blobs` table. */
+export interface EncodedBlob {
+  bytes: Uint8Array;
+  compressed: boolean;
+  /** UTF-8 byte length of the original content. */
+  size: number;
+}
+
+/** Encodes content for the `blobs` table: deflate above 1 KiB when it is smaller. */
+export function encodeBlob(content: string): EncodedBlob {
+  return callCore(() => {
+    const blob = encode_blob(content);
+    try {
+      return { bytes: blob.bytes, compressed: blob.compressed, size: blob.size };
+    } finally {
+      blob.free();
+    }
+  });
+}
+
+/** Decodes stored blob bytes. Throws if the stored bytes are corrupt. */
+export function decodeBlob(bytes: Uint8Array, compressed: boolean): string {
+  return callCore(() => decode_blob(bytes, compressed));
+}
+
 /** Evaluates a commit against the loaded state. Without `limits`, the core's defaults apply. */
 export function evaluateCommit(
-  input: CommitInput,
+  input: CommitInput | UncheckedCommitInput,
   state: StateView,
   caller: Caller,
   limits?: Limits,

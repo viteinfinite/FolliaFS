@@ -1,0 +1,102 @@
+// The WebSocket message protocol (spec "Operations and protocol"): JSON text
+// frames `{ "id", "op", ...args }`, answered with `{ "id", "result" }` or
+// `{ "id", "error" }`. Handling is synchronous, so frames are answered in
+// arrival order and clients may pipeline.
+
+import { batch } from "./ops/batch";
+import { commit } from "./ops/commit";
+import { list } from "./ops/list";
+import { read } from "./ops/read";
+import { type AuthenticatedCaller, type ErrorBody, invalid, isObject, OpError, tooLarge } from "./protocol";
+import type { NamespaceStore } from "./storage";
+
+/** 8 MiB of commit content plus room for JSON overhead. */
+export const MAX_FRAME_BYTES = 9 * 1024 * 1024;
+
+export type RequestId = string | number | null;
+
+export type Response = { id: RequestId; result: unknown } | { id: RequestId; error: ErrorBody };
+
+export interface MessageContext {
+  storage: DurableObjectStorage;
+  store: NamespaceStore;
+  caller: AuthenticatedCaller;
+}
+
+/** Answers one frame. Never throws: unexpected failures become an `internal` error. */
+export function handleFrame(frame: string | ArrayBuffer, context: MessageContext): Response {
+  let id: RequestId = null;
+  try {
+    const request = parseFrame(frame);
+    id = request.id;
+    const { op, ...args } = request.body;
+    if (typeof op !== "string") {
+      throw invalid("request has no `op`");
+    }
+    return { id, result: runOp(op, args, context) };
+  } catch (error) {
+    if (error instanceof OpError) {
+      return { id, error: error.error };
+    }
+    // Never echo the exception: it could quote file contents.
+    console.error("follia: request failed", error instanceof Error ? error.name : typeof error);
+    return { id, error: { status: "internal", message: "internal error" } };
+  }
+}
+
+function runOp(op: string, args: Record<string, unknown>, context: MessageContext): unknown {
+  switch (op) {
+    case "read":
+      return read(context.store, args);
+    case "list":
+      return list(context.store, args);
+    case "batch":
+      return batch(context.store, args);
+    case "commit":
+      return commit(context.storage, context.store, context.caller, args);
+    default:
+      throw invalid(`unknown op ${JSON.stringify(op)}`);
+  }
+}
+
+/** Parses a frame into its id and the rest of the request. */
+function parseFrame(frame: string | ArrayBuffer): { id: string | number; body: Record<string, unknown> } {
+  if (typeof frame !== "string") {
+    throw invalid("binary frames are not supported; send JSON text frames");
+  }
+  if (exceedsFrameLimit(frame)) {
+    throw tooLarge(`frames are limited to ${MAX_FRAME_BYTES} bytes`);
+  }
+  let message: unknown;
+  try {
+    message = JSON.parse(frame);
+  } catch {
+    throw invalid("frame is not valid JSON");
+  }
+  if (!isObject(message) || (typeof message.id !== "string" && typeof message.id !== "number")) {
+    throw invalid("a request is a JSON object with an `id` (string or number) and an `op`");
+  }
+  const { id, ...body } = message;
+  return { id, body };
+}
+
+/** True when the frame is more than MAX_FRAME_BYTES of UTF-8. */
+function exceedsFrameLimit(text: string): boolean {
+  // A UTF-16 code unit takes at most 3 UTF-8 bytes, so most frames need no count.
+  if (text.length * 3 <= MAX_FRAME_BYTES) {
+    return false;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) {
+      bytes += 1;
+    } else if (unit < 0x800 || (unit >= 0xd800 && unit <= 0xdfff)) {
+      // Each half of a surrogate pair counts 2: 4 bytes for the pair.
+      bytes += 2;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes > MAX_FRAME_BYTES;
+}

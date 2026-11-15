@@ -50,6 +50,17 @@ export interface CommitInput {
   message?: string;
 }
 
+/**
+ * A commit as received from a client: the outer shape is checked, the ops
+ * and preconditions are validated by the core.
+ */
+export interface UncheckedCommitInput {
+  ops: unknown[];
+  reads: unknown[];
+  folders: unknown[];
+  message: string;
+}
+
 /** One row of the `files` table, tombstones included (model.rs `FileState`). */
 export interface FileState {
   version: number;

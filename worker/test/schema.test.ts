@@ -8,7 +8,7 @@ function stubFor(namespace: string) {
 }
 
 describe("schema", () => {
-  it("creates exactly the version 1 tables", async () => {
+  it("creates exactly the expected tables", async () => {
     const tables = await runInDurableObject(stubFor("schema-tables"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>(
@@ -17,7 +17,7 @@ describe("schema", () => {
         .toArray()
         .map((row) => row.name),
     );
-    expect(tables).toEqual(["blobs", "commits", "file_versions", "files", "idempotency", "meta"]);
+    expect(tables).toEqual(["blobs", "commits", "connections", "file_versions", "files", "idempotency", "meta"]);
   });
 
   it("seeds meta", async () => {
@@ -28,9 +28,9 @@ describe("schema", () => {
       { key: "epoch", value: "1" },
       { key: "history_budget_bytes", value: "2147483648" },
       { key: "history_floor_seq", value: "0" },
-      { key: "schema_version", value: "1" },
+      { key: "schema_version", value: "2" },
     ]);
-    expect(SCHEMA_VERSION).toBe(1);
+    expect(SCHEMA_VERSION).toBe(2);
   });
 
   it("gives files a created_seq column", async () => {
@@ -43,6 +43,16 @@ describe("schema", () => {
     expect(columns).toEqual(["path", "content_hash", "version", "deleted", "commit_seq", "created_seq"]);
   });
 
+  it("gives connections only a connection id and the caller", async () => {
+    const columns = await runInDurableObject(stubFor("schema-connections"), (_instance, state) =>
+      state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM pragma_table_info('connections') ORDER BY cid")
+        .toArray()
+        .map((row) => row.name),
+    );
+    expect(columns).toEqual(["conn_id", "identity", "kind", "admin", "access", "opened_at"]);
+  });
+
   it("is idempotent when run again", async () => {
     const version = await runInDurableObject(stubFor("schema-again"), (_instance, state) => {
       migrate(state.storage);
@@ -51,6 +61,6 @@ describe("schema", () => {
         .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
         .one().value;
     });
-    expect(version).toBe("1");
+    expect(version).toBe("2");
   });
 });

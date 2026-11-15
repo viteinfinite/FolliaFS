@@ -8,7 +8,7 @@
 use follia_core::{Caller, CommitInput, FolliaError, Limits, StateView};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::prelude::{wasm_bindgen, JsError};
 
 /// The result envelope returned to JavaScript.
 #[derive(Serialize)]
@@ -67,6 +67,41 @@ pub fn content_hash(content: &str) -> String {
 #[wasm_bindgen]
 pub fn normalize_path(raw: &str) -> String {
     Envelope::from_result(follia_core::normalize_path(raw)).to_json()
+}
+
+/// Normalizes a folder prefix (ends in `/`; the root is `""`). Returns
+/// `{"ok": "<prefix>"}` or `{"err": <FolliaError>}`.
+#[wasm_bindgen]
+pub fn normalize_prefix(raw: &str) -> String {
+    Envelope::from_result(follia_core::normalize_prefix(raw)).to_json()
+}
+
+/// Blob bytes to store, whether they are deflate-compressed, and the UTF-8
+/// size of the original content. Read the fields, then call `free()`.
+#[wasm_bindgen(getter_with_clone)]
+pub struct EncodedBlob {
+    pub bytes: Vec<u8>,
+    pub compressed: bool,
+    pub size: u32,
+}
+
+/// Encodes content for the `blobs` table (deflate above 1 KiB when smaller).
+#[wasm_bindgen]
+pub fn encode_blob(content: &str) -> EncodedBlob {
+    let blob = follia_core::encode_blob(content);
+    EncodedBlob {
+        bytes: blob.bytes,
+        compressed: blob.compressed,
+        // Files are capped at 4 MiB, far below u32::MAX.
+        size: u32::try_from(content.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// Decodes stored blob bytes. Throws when the bytes are corrupt, which only
+/// happens if storage was damaged.
+#[wasm_bindgen]
+pub fn decode_blob(bytes: &[u8], compressed: bool) -> Result<String, JsError> {
+    follia_core::decode_blob(bytes, compressed).map_err(|error| JsError::new(&error.to_string()))
 }
 
 /// Evaluates a commit. Returns `{"ok": <CommitPlan>}` or `{"err": <FolliaError>}`.
@@ -132,6 +167,27 @@ mod tests {
         );
         let err = parse(&normalize_path("../x"));
         assert_eq!(err["err"]["status"], "invalid");
+    }
+
+    #[test]
+    fn normalize_prefix_envelopes() {
+        assert_eq!(parse(&normalize_prefix("talks")), json!({"ok": "talks/"}));
+        assert_eq!(parse(&normalize_prefix("")), json!({"ok": ""}));
+        assert_eq!(parse(&normalize_prefix("../x"))["err"]["status"], "invalid");
+    }
+
+    #[test]
+    fn blobs_round_trip() {
+        let text = "Follia è una variazione.\n".repeat(100);
+        let blob = encode_blob(&text);
+        assert!(blob.compressed);
+        assert_eq!(blob.size as usize, text.len());
+        assert_eq!(decode_blob(&blob.bytes, blob.compressed).unwrap(), text);
+
+        let small = encode_blob("hi");
+        assert!(!small.compressed);
+        assert_eq!(small.bytes, b"hi");
+        assert_eq!(encode_blob("è").size, 2);
     }
 
     #[test]

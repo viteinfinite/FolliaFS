@@ -1,4 +1,7 @@
-// Worker entry point: routes requests to the namespace Durable Objects.
+// Worker entry point: authenticates requests and routes them to the
+// namespace Durable Objects.
+
+import { authenticate, CALLER_HEADER, errorResponse, offeredProtocols, PROTOCOL } from "./auth";
 
 export { NamespaceDO } from "./namespace-do";
 
@@ -6,6 +9,7 @@ export { NamespaceDO } from "./namespace-do";
 const NAMESPACE_NAME = /^[a-z0-9-]{1,63}$/;
 
 const INFO_ROUTE = /^\/v1\/ns\/([^/]+)\/_info$/;
+const SOCKET_ROUTE = /^\/v1\/ns\/([^/]+)\/ws$/;
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -20,23 +24,67 @@ export default {
       return namespaceInfo(env, infoMatch[1]);
     }
 
+    const socketMatch = SOCKET_ROUTE.exec(url.pathname);
+    if (request.method === "GET" && socketMatch !== null) {
+      return openSocket(request, env, socketMatch[1]);
+    }
+
     return json({ status: "not_found" }, 404);
   },
 } satisfies ExportedHandler<Env>;
 
 async function namespaceInfo(env: Env, namespace: string): Promise<Response> {
   if (!NAMESPACE_NAME.test(namespace)) {
-    return json(
-      {
-        status: "invalid",
-        message: "namespace must be 1 to 63 characters of lowercase a-z, 0-9 and -",
-        details: [],
-      },
-      400,
-    );
+    return invalidNamespace();
   }
   const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
   return json(await stub.info(namespace));
+}
+
+/**
+ * `GET /v1/ns/:ns/ws`: authenticates the caller, then hands the upgrade to
+ * the namespace's Durable Object. The Durable Object receives a fresh
+ * request carrying only the upgrade and the caller resolved here, so no
+ * client header can claim an identity.
+ */
+async function openSocket(request: Request, env: Env, namespace: string): Promise<Response> {
+  if (!NAMESPACE_NAME.test(namespace)) {
+    return invalidNamespace();
+  }
+  // The caller header is only ever set by this Worker.
+  const incoming = new Headers(request.headers);
+  incoming.delete(CALLER_HEADER);
+
+  if (incoming.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return errorResponse(426, "invalid", "this route needs a WebSocket upgrade");
+  }
+  const protocols = offeredProtocols(incoming);
+  if (protocols.length > 0 && !protocols.includes(PROTOCOL)) {
+    return errorResponse(400, "invalid", `offered subprotocols must include ${PROTOCOL}`);
+  }
+
+  const auth = await authenticate(incoming, env, namespace);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const headers = new Headers({ Upgrade: "websocket", [CALLER_HEADER]: JSON.stringify(auth.caller) });
+  if (protocols.length > 0) {
+    headers.set("Sec-WebSocket-Protocol", PROTOCOL);
+  }
+  const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
+  return stub.fetch(new Request("https://namespace.internal/ws", { headers }));
+}
+
+function invalidNamespace(): Response {
+  return json(
+    {
+      status: "invalid",
+      message: "namespace must be 1 to 63 characters of lowercase a-z, 0-9 and -",
+      details: [],
+    },
+    400,
+  );
 }
 
 function json(body: unknown, status = 200): Response {

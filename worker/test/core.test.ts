@@ -3,7 +3,16 @@
 
 import { describe, expect, it } from "vitest";
 
-import { contentHash, coreVersion, evaluateCommit, normalizePath, unifiedDiff } from "../src/core";
+import {
+  contentHash,
+  coreVersion,
+  decodeBlob,
+  encodeBlob,
+  evaluateCommit,
+  normalizePath,
+  normalizePrefix,
+  unifiedDiff,
+} from "../src/core";
 import type { Caller, StateView } from "../src/types";
 
 const AGENT: Caller = { identity: "agent-1", kind: "agent", admin: false };
@@ -77,5 +86,28 @@ describe("core (WASM)", () => {
 
   it("produces unified diffs", () => {
     expect(unifiedDiff("one\ntwo\n", "one\n2\n", "v1", "v2")).toBe("--- v1\n+++ v2\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n");
+  });
+
+  it("normalizes prefixes", () => {
+    expect(normalizePrefix("talks")).toEqual({ ok: "talks/" });
+    expect(normalizePrefix("talks/")).toEqual({ ok: "talks/" });
+    expect(normalizePrefix("")).toEqual({ ok: "" });
+  });
+
+  it("encodes blobs: raw up to 1 KiB, deflate above when smaller", () => {
+    const small = encodeBlob("héllo");
+    expect(small).toEqual({ bytes: new TextEncoder().encode("héllo"), compressed: false, size: 6 });
+
+    const text = "Così è la follia. 🎻\n".repeat(200);
+    const large = encodeBlob(text);
+    expect(large.compressed).toBe(true);
+    expect(large.size).toBe(new TextEncoder().encode(text).length);
+    expect(large.bytes.length).toBeLessThan(large.size);
+    expect(decodeBlob(large.bytes, true)).toBe(text);
+    expect(decodeBlob(small.bytes, false)).toBe("héllo");
+  });
+
+  it("throws on corrupt blobs", () => {
+    expect(() => decodeBlob(new Uint8Array([0xff, 0xff, 0xff]), true)).toThrow();
   });
 });

@@ -5,6 +5,7 @@
 //! Nothing in this crate touches a file system, clock, random source or
 //! network, so the same code runs natively and as WASM inside the writer.
 
+pub mod blob;
 pub mod commit;
 pub mod diff;
 pub mod edit;
@@ -16,6 +17,7 @@ pub mod path;
 pub mod preconditions;
 pub mod regex_edit;
 
+pub use blob::{decode_blob, encode_blob, EncodedBlob, COMPRESS_THRESHOLD};
 pub use commit::{
     evaluate_commit, ChangeKind, CommitInput, CommitPlan, FileChange, Limits, StateView,
 };
