@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "follia",
+  "main": "src/index.ts",
+  // Newest date supported by the workerd bundled with
+  // @cloudflare/vitest-pool-workers 0.23.0, so tests and `wrangler dev` match.
+  "compatibility_date": "2026-08-22",
+  "durable_objects": {
+    "bindings": [{ "name": "NAMESPACE", "class_name": "NamespaceDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NamespaceDO"] }],
+  "env": {
+    "dev": {
+      "name": "follia-dev",
+      "durable_objects": {
+        "bindings": [{ "name": "NAMESPACE", "class_name": "NamespaceDO" }]
+      },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["NamespaceDO"] }]
+    }
+  }
+}

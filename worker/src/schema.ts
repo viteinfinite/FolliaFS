@@ -1,0 +1,122 @@
+// Per-namespace SQLite schema, versioned by `meta.schema_version`.
+//
+// Each migration runs in its own transaction together with the version bump,
+// so a namespace is always at exactly one schema version. Append new
+// migrations to the end of `MIGRATIONS`; never edit one that has shipped.
+
+type Migration = (sql: SqlStorage) => void;
+
+/** Version 1: the core tables (spec "Concepts and data model"). */
+function createCoreTables(sql: SqlStorage): void {
+  // Current state, tombstones included. `created_seq` is the seq at which the
+  // path last became live (PLAN "Design notes"). The path primary key gives
+  // ordered range scans for prefixes.
+  sql.exec(`
+    CREATE TABLE files (
+      path TEXT PRIMARY KEY,
+      content_hash TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      commit_seq INTEGER NOT NULL,
+      created_seq INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID
+  `);
+
+  // Content stored once per distinct content hash.
+  sql.exec(`
+    CREATE TABLE blobs (
+      hash TEXT PRIMARY KEY,
+      content BLOB NOT NULL,
+      size INTEGER NOT NULL,
+      compressed INTEGER NOT NULL DEFAULT 0
+    ) STRICT, WITHOUT ROWID
+  `);
+
+  // Audit log; `seq` is the namespace-wide commit sequence.
+  sql.exec(`
+    CREATE TABLE commits (
+      seq INTEGER PRIMARY KEY,
+      epoch INTEGER NOT NULL,
+      author TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT
+  `);
+
+  // History and snapshot lookups; `content_hash` is NULL for tombstones.
+  sql.exec(`
+    CREATE TABLE file_versions (
+      path TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      commit_seq INTEGER NOT NULL,
+      content_hash TEXT,
+      PRIMARY KEY (path, version)
+    ) STRICT, WITHOUT ROWID
+  `);
+
+  // Results of retried commits.
+  sql.exec(`
+    CREATE TABLE idempotency (
+      epoch INTEGER NOT NULL,
+      token TEXT NOT NULL,
+      key TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      result TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      PRIMARY KEY (epoch, token, key)
+    ) STRICT, WITHOUT ROWID
+  `);
+
+  sql.exec(`
+    CREATE TABLE meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec(
+    `INSERT INTO meta (key, value) VALUES
+      ('epoch', '1'),
+      ('history_floor_seq', '0'),
+      ('history_budget_bytes', '2147483648')`,
+  );
+}
+
+/** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
+const MIGRATIONS: Migration[] = [createCoreTables];
+
+/** The schema version a fully migrated namespace is at. */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** Brings the namespace's schema up to `SCHEMA_VERSION`. Safe to call on every start. */
+export function migrate(storage: DurableObjectStorage): void {
+  const current = readSchemaVersion(storage.sql);
+  if (current > SCHEMA_VERSION) {
+    throw new Error(
+      `namespace schema version ${current} is newer than this code (${SCHEMA_VERSION})`,
+    );
+  }
+  for (let version = current; version < SCHEMA_VERSION; version++) {
+    storage.transactionSync(() => {
+      MIGRATIONS[version](storage.sql);
+      storage.sql.exec(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+        String(version + 1),
+      );
+    });
+  }
+}
+
+/** The namespace's schema version, or 0 for a new, empty namespace. */
+function readSchemaVersion(sql: SqlStorage): number {
+  const metaTables = sql
+    .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+    .toArray();
+  if (metaTables.length === 0) {
+    return 0;
+  }
+  const rows = sql
+    .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
+    .toArray();
+  return rows.length === 0 ? 0 : Number(rows[0].value);
+}

@@ -9,7 +9,10 @@ publish = false
 [dependencies]
 hex = "0.4"
 json-patch = { version = "4", default-features = false }
-regex = "1"
+# Unicode-aware \w, \d, \s, \b and case folding are kept; the \p{...}
+# general category, script, age, boolean-property and segmentation tables are
+# dropped to keep the WASM small (spec "Performance": trimmed regex tables).
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
