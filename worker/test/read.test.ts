@@ -27,6 +27,7 @@ describe("snapshot reads (at_seq)", () => {
         { path: b, status: "not_found" },
       ],
       epoch: 1,
+      head_seq: s5,
       at_seq: s1 - 1,
     });
     expect((await at(s1)).files).toMatchObject([{ path: a, version: 1, content: "a1" }, { path: b, status: "not_found" }]);

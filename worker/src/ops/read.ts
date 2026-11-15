@@ -38,6 +38,11 @@ export type ReadFile =
 export interface ReadResult {
   files: ReadFile[];
   epoch: number;
+  /**
+   * The namespace's head seq when the files were read: a client that reads,
+   * then subscribes with `since_seq: head_seq`, misses no change.
+   */
+  head_seq: number;
   /** Present for a snapshot read. */
   at_seq?: number;
 }
@@ -56,8 +61,9 @@ export function read(store: NamespaceStore, caller: AuthenticatedCaller, args: R
     scope.require(request.path);
   }
   const epoch = store.epoch();
+  const headSeq = store.headSeq();
   if (args.at_seq === undefined) {
-    return { files: requests.map((request) => readCurrent(store, request)), epoch };
+    return { files: requests.map((request) => readCurrent(store, request)), epoch, head_seq: headSeq };
   }
 
   const atSeq = parseAtSeq(store, args.at_seq);
@@ -67,7 +73,12 @@ export function read(store: NamespaceStore, caller: AuthenticatedCaller, args: R
   if (atSeq < store.historyFloorSeq()) {
     throw snapshotExpired(store, `at_seq ${atSeq} is below the history floor`);
   }
-  return { files: requests.map((request) => readAtSeq(store, request.path, atSeq)), epoch, at_seq: atSeq };
+  return {
+    files: requests.map((request) => readAtSeq(store, request.path, atSeq)),
+    epoch,
+    head_seq: headSeq,
+    at_seq: atSeq,
+  };
 }
 
 function readCurrent(store: NamespaceStore, request: PathRequest): ReadFile {

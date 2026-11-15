@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "sourceMap": true,
+    // The library itself runs in browsers too: no Node types in src/.
+    "types": []
+  },
+  "include": ["src"]
+}

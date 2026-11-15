@@ -10,6 +10,7 @@ mod namespace;
 mod read;
 mod revert;
 mod token;
+mod watch;
 mod write;
 
 use follia_client::{Client, ClientError, ServerError};
@@ -24,6 +25,11 @@ use crate::session::Session;
 /// Runs one command. When the server reports a new epoch (the namespace was
 /// restored), the session's versions are reset before the error is reported.
 pub async fn run(command: Command, config: &Config) -> Result<(), CliError> {
+    // `watch` opens no session: what it prints is not part of any read set.
+    let command = match command {
+        Command::Watch(args) => return watch::run(config, args).await,
+        other => other,
+    };
     let mut session = Session::open(config.session.as_deref(), &config.url, &config.namespace)?;
     let outcome = execute(command, config, &mut session).await;
     if let Err(error) = &outcome {
@@ -53,6 +59,7 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
         Command::MvDir(args) => write::mv_dir(args, &session.state)?,
         Command::Rm(args) => write::rm(args, &session.state)?,
         Command::Commit(args) => commit::from_stdin(args, &session.state)?,
+        Command::Watch(_) => unreachable!("handled by `run` without a session"),
     };
     commit::send(config, session, planned).await
 }

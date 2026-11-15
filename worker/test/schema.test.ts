@@ -28,6 +28,7 @@ describe("schema", () => {
       "files",
       "idempotency",
       "meta",
+      "subscriptions",
       "tokens",
     ]);
   });
@@ -41,9 +42,9 @@ describe("schema", () => {
       { key: "history_budget_bytes", value: "2147483648" },
       { key: "history_floor_seq", value: "0" },
       { key: "namespace", value: "schema-meta" },
-      { key: "schema_version", value: "4" },
+      { key: "schema_version", value: "5" },
     ]);
-    expect(SCHEMA_VERSION).toBe(4);
+    expect(SCHEMA_VERSION).toBe(5);
   });
 
   it("gives files a created_seq column", async () => {
@@ -113,6 +114,7 @@ describe("schema", () => {
       const sql = state.storage.sql;
       // Take the namespace back to version 3, as CP7 left it, with a
       // connection opened by a static token.
+      sql.exec("DROP TABLE subscriptions");
       sql.exec("DROP TABLE tokens");
       for (const column of ["paths", "token_id", "expires_at"]) {
         sql.exec(`ALTER TABLE connections DROP COLUMN ${column}`);
@@ -130,7 +132,7 @@ describe("schema", () => {
       };
     });
     expect(result).toEqual({
-      version: "4",
+      version: "5",
       connection: [{ identity: "alice", paths: '["**"]', token_id: null, expires_at: null }],
       tokens: 0,
     });
@@ -154,6 +156,25 @@ describe("schema", () => {
         .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
         .one().value;
     });
-    expect(version).toBe("4");
+    expect(version).toBe("5");
+  });
+
+  it("upgrades a version 4 namespace with a subscriptions table", async () => {
+    const result = await runInDurableObject(await created("schema-upgrade-v4"), (_instance, state) => {
+      const sql = state.storage.sql;
+      // Take the namespace back to version 4, as CP8 left it.
+      sql.exec("DROP TABLE subscriptions");
+      sql.exec("UPDATE meta SET value = '4' WHERE key = 'schema_version'");
+
+      migrate(state.storage);
+      return {
+        version: sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'").one().value,
+        columns: sql
+          .exec<{ name: string }>("SELECT name FROM pragma_table_info('subscriptions') ORDER BY cid")
+          .toArray()
+          .map((row) => row.name),
+      };
+    });
+    expect(result).toEqual({ version: "5", columns: ["conn_id", "id", "prefix", "created_at"] });
   });
 });

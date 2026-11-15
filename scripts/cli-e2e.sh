@@ -13,9 +13,10 @@
 # folder and uses fresh session files for an agent and a human, so it can be
 # rerun. The namespace is created first if needed (with the admin token).
 # The CP8 scenarios issue and revoke their own tokens and leave no
-# validation rules behind. The last scenario bumps the namespace's epoch (a
-# simulated restore). Prints one PASS/FAIL line per scenario; exits non-zero
-# if any failed.
+# validation rules behind. The `watch` scenario follows commits live. The
+# last scenario bumps the namespace's epoch (a simulated restore), with a
+# `follia watch` open to see it stop. Prints one PASS/FAIL line per
+# scenario; exits non-zero if any failed.
 
 set -euo pipefail
 
@@ -584,6 +585,50 @@ check "revoked token exit" "$CODE" 5
 check "revoked token status" "$(jget "$OUT" status)" forbidden
 done_scenario
 
+# --- Change stream: follia watch ------------------------------------------------
+
+# wait_for_line FILE PATTERN: waits up to 10 s for a line matching PATTERN.
+wait_for_line() {
+  for _ in $(seq 1 100); do
+    if grep -qE "$2" "$1" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+scenario "watch prints one JSON line per commit under its prefix; resync exits 3; a refused token exits 5"
+run reader list "$RUN"
+WATCH_FROM="$(jget "$OUT" head_seq)"
+FOLLIA_TOKEN="$READER_TOKEN" FOLLIA_SESSION="" "$FOLLIA" watch "$RUN/watch" --since "$WATCH_FROM" \
+  >"$WORK/watch.out" 2>"$WORK/watch.err" &
+WATCH_PID=$!
+disown "$WATCH_PID" # stopped with `kill` below; no job notice
+run script write "$RUN/watch/a.md" --create <<<"a"
+WATCH_A="$(jget "$OUT" seq)"
+run script write "$RUN/elsewhere.md" --create <<<"not watched"
+run script write "$RUN/watch/b.md" --create <<<"b"
+WATCH_B="$(jget "$OUT" seq)"
+wait_for_line "$WORK/watch.out" "\"seq\":$WATCH_B[,}]" || true
+kill "$WATCH_PID" 2>/dev/null || true
+OUT="$(cat "$WORK/watch.out")"
+ERR="$(cat "$WORK/watch.err")"
+check "one line per watched commit" "$(wc -l <"$WORK/watch.out" | tr -d ' ')" 2
+check "first seq" "$(jget "$(sed -n 1p "$WORK/watch.out")" seq)" "$WATCH_A"
+check "first op" "$(jget "$(sed -n 1p "$WORK/watch.out")" op)" change
+check "first file" "$(jget "$(sed -n 1p "$WORK/watch.out")" files 0 path)" "$RUN/watch/a.md"
+check "second seq" "$(jget "$(sed -n 2p "$WORK/watch.out")" seq)" "$WATCH_B"
+run reader watch "$RUN/watch" --since 999999999
+check "resync exit" "$CODE" 3
+check "resync op" "$(jget "$OUT" op)" resync
+check "resync reason" "$(jget "$OUT" reason)" ahead_of_head
+check_contains "resync hint" "$ERR" "read again"
+run stranger watch
+check "refused token exit" "$CODE" 5
+check "refused token status" "$(jget "$OUT" status)" forbidden
+done_scenario
+
 # --- Epochs: a restore resets every session -------------------------------------
 
 scenario "bump-epoch is admin only; afterwards the CLI exits 3 with epoch_changed and resets the session"
@@ -591,10 +636,27 @@ bump_epoch "$HUMAN_TOKEN"
 check "non-admin bump status" "$CODE" 403
 check "non-admin bump body" "$(jget "$OUT" status)" forbidden
 EPOCH_BEFORE="$(jget "$(cat "$AGENT_SESSION")" epoch)"
+# A watch open during the restore stops with exit 3 and an epoch_changed line.
+FOLLIA_TOKEN="$READER_TOKEN" FOLLIA_SESSION="" "$FOLLIA" watch >"$WORK/epoch-watch.out" 2>"$WORK/epoch-watch.err" &
+EPOCH_WATCH_PID=$!
+wait_for_line "$WORK/epoch-watch.err" "watching" || true
 bump_epoch "$ADMIN_TOKEN"
 check "admin bump status" "$CODE" 200
 NEW_EPOCH="$(jget "$OUT" epoch)"
 check "epoch moved by one" "$NEW_EPOCH" "$((EPOCH_BEFORE + 1))"
+# Give it 10 s to stop on its own; a watch that hangs is a failure, not a stuck run.
+for _ in $(seq 1 100); do
+  kill -0 "$EPOCH_WATCH_PID" 2>/dev/null || break
+  sleep 0.1
+done
+kill "$EPOCH_WATCH_PID" 2>/dev/null || true
+set +e
+wait "$EPOCH_WATCH_PID"
+WATCH_CODE=$?
+set -e
+check "watch exit on epoch change" "$WATCH_CODE" 3
+check "watch epoch_changed line" "$(jget "$(cat "$WORK/epoch-watch.out")" op)" epoch_changed
+check "watch new epoch" "$(jget "$(cat "$WORK/epoch-watch.out")" epoch)" "$NEW_EPOCH"
 run agent read "$TALK"
 check "read after bump exit" "$CODE" 3
 check "status" "$(jget "$OUT" status)" epoch_changed

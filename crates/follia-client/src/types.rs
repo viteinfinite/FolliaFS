@@ -61,6 +61,10 @@ impl ReadPath {
 pub struct ReadResult {
     pub files: Vec<ReadFile>,
     pub epoch: u64,
+    /// The head seq when the files were read: subscribing with this as
+    /// `since_seq` misses no later change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_seq: Option<u64>,
     /// Present for a snapshot read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_seq: Option<u64>,

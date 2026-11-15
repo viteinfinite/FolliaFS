@@ -1,0 +1,158 @@
+// The protocol's requests and results, mirroring the server's JSON
+// (worker/src/ops/*.ts and worker/src/subscriptions/). Field names are the
+// wire names (snake_case), so results can be passed on as they are.
+
+/** The server's first frame on a connection. */
+export interface Hello {
+  epoch: number;
+  head_seq: number;
+}
+
+/** A path to read, with optional conditions. */
+export type ReadPath = string | { path: string; if_hash?: string; since_version?: number };
+
+export interface ReadOptions {
+  /** Read every file as of this commit (a snapshot). */
+  at_seq?: number;
+}
+
+export type ReadFile =
+  | { path: string; version: number; content_hash: string; content: string }
+  /** `version` is the tombstone's version when the path was deleted. */
+  | { path: string; status: "not_found"; version?: number }
+  | { path: string; status: "not_modified"; version: number; content_hash: string }
+  /** The change from `base_version` to `version`, as a unified diff. */
+  | { path: string; version: number; content_hash: string; base_version: number; diff: string };
+
+export interface ReadResult {
+  files: ReadFile[];
+  epoch: number;
+  /** The head when the files were read: subscribe with `sinceSeq: head_seq` to miss nothing after. */
+  head_seq: number;
+  at_seq?: number;
+}
+
+export interface ListEntry {
+  path: string;
+  version: number;
+  size: number;
+  content_hash: string;
+}
+
+export interface ListResult {
+  prefix: string;
+  entries: ListEntry[];
+  membership_seq: number;
+  content_seq: number;
+  head_seq: number;
+  epoch: number;
+}
+
+export type BatchRequest = ({ op: "read"; paths: ReadPath[] } & ReadOptions) | { op: "list"; prefix: string };
+
+export interface BatchResult {
+  results: ({ result: ReadResult | ListResult } | { error: { status: string; [key: string]: unknown } })[];
+}
+
+/** One operation of a commit (see the protocol docs for every field). */
+export type CommitOp = { op: string; path?: string; [key: string]: unknown };
+
+export interface CommitRequest {
+  ops: CommitOp[];
+  /** Files the commit relied on reading, with the versions read. */
+  reads?: { path: string; version: number }[];
+  /** Folders the commit relied on listing. */
+  folders?: { prefix: string; membership_seq?: number; content_seq?: number }[];
+  message?: string;
+  /** Generated when absent; reuse the same key only to retry the same commit. */
+  idempotency_key?: string;
+}
+
+export interface CommittedFile {
+  path: string;
+  version: number;
+  deleted: boolean;
+  content_hash: string | null;
+}
+
+export interface CommitResult {
+  seq: number;
+  epoch: number;
+  files: CommittedFile[];
+  reverts_seq?: number;
+  /** Present when this is the stored result of an earlier attempt with the same key. */
+  replayed?: true;
+}
+
+export interface LogRequest {
+  path?: string;
+  prefix?: string;
+  before_seq?: number;
+  limit?: number;
+}
+
+export interface LogCommit {
+  seq: number;
+  author: string;
+  kind: string;
+  message: string;
+  created_at: number;
+  reverts_seq: number | null;
+  files: { path: string; version: number; deleted: boolean }[];
+  files_truncated?: true;
+}
+
+export interface LogResult {
+  commits: LogCommit[];
+  next_before_seq: number | null;
+  history_floor_seq: number;
+  head_seq: number;
+  epoch: number;
+}
+
+/** A file changed by a commit. No content: read it if you need it. */
+export interface ChangedFile {
+  path: string;
+  version: number;
+  deleted: boolean;
+  /** Null for a tombstone. */
+  content_hash: string | null;
+}
+
+/** One commit on the change stream, limited to the files the subscription may see. */
+export interface Change {
+  op: "change";
+  /** Server-side subscription ids; they change on every reconnect. */
+  subscriptions: string[];
+  seq: number;
+  epoch: number;
+  author: string;
+  kind: string;
+  message: string;
+  created_at: number;
+  reverts_seq: number | null;
+  files: ChangedFile[];
+  /** More files matched than are listed: list the prefix to see them all. */
+  files_truncated?: true;
+}
+
+/** Why a subscription could not continue from where it was. */
+export type ResyncReason = "epoch_changed" | "below_history_floor" | "ahead_of_head" | "backlog_too_large";
+
+/** The subscription could not be continued without a gap: re-read what you watch. */
+export interface Resync {
+  reason: ResyncReason;
+  epoch: number;
+  /** The subscription goes on from this seq. */
+  head_seq: number;
+}
+
+/** The server's reply to `subscribe`. */
+export interface SubscribeReply {
+  subscription_id: string;
+  prefix: string;
+  epoch: number;
+  head_seq: number;
+  /** How many backlog change frames follow the reply. */
+  backlog: number;
+}

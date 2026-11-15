@@ -2,7 +2,7 @@
 name = "follia-client"
 version = "0.1.0"
 edition = "2021"
-description = "Native async Follia client: one pipelined WebSocket per namespace, typed read, list, batch, commit, log, blame, revert and token ops; namespace creation over HTTP."
+description = "Native async Follia client: one pipelined WebSocket per namespace, typed read, list, batch, commit, log, blame, revert, subscribe and token ops; namespace creation over HTTP."
 license = "UNLICENSED"
 publish = false
 

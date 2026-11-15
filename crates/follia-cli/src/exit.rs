@@ -20,7 +20,8 @@ Exit codes:
   1  transport, protocol, internal or session-file error
   2  usage error (bad flags, missing FOLLIA_TOKEN or FOLLIA_NS)
   3  conflict: something changed since this session read it; read again and retry.
-     Also epoch_changed: the namespace was restored; the session was reset, read again
+     Also epoch_changed: the namespace was restored; the session was reset, read again.
+     `watch`: resync or epoch_changed; read again, then watch from the new head
   4  rejected as written: invalid, match_count, too_large, not_found,
      snapshot_expired (--at-seq or a revert below the history kept),
      or no known version to base a write on (read the file first)
@@ -43,6 +44,9 @@ pub enum CliError {
     Io(String),
     /// Bad configuration or flags.
     Usage(String),
+    /// The command already printed what happened on stdout (`follia watch`
+    /// prints its last event as a JSON line); exit with this code and hint.
+    Reported { exit_code: u8, hint: String },
 }
 
 impl CliError {
@@ -62,6 +66,7 @@ impl CliError {
                 exit_code_for_status(&ErrorStatus::parse(error.code()))
             }
             CliError::Usage(_) => EXIT_USAGE,
+            CliError::Reported { exit_code, .. } => *exit_code,
         }
     }
 
@@ -81,6 +86,7 @@ impl CliError {
             CliError::Session(message) => json!({ "status": "session", "message": message }),
             CliError::Io(message) => json!({ "status": "io", "message": message }),
             CliError::Usage(message) => json!({ "status": "usage", "message": message }),
+            CliError::Reported { .. } => Value::Null,
         }
     }
 
@@ -101,7 +107,13 @@ impl CliError {
             CliError::Session(message) => format!("follia: session file: {message}"),
             CliError::Io(message) => format!("follia: {message}"),
             CliError::Usage(message) => format!("follia: {message}"),
+            CliError::Reported { hint, .. } => hint.clone(),
         }
+    }
+
+    /// True when the command printed its own output already.
+    pub fn is_reported(&self) -> bool {
+        matches!(self, CliError::Reported { .. })
     }
 }
 

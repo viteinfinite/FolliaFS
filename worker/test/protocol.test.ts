@@ -40,7 +40,7 @@ describe("message protocol", () => {
 
   it("rejects unknown ops and requests without an op, keeping the id", async () => {
     const client = await connect();
-    expect(await client.send("subscribe", { prefix: "" })).toMatchObject({ id: 1, error: { status: "invalid" } });
+    expect(await client.send("frobnicate", { prefix: "" })).toMatchObject({ id: 1, error: { status: "invalid" } });
     expect(await client.sendRaw('{"id":"x"}', "x")).toMatchObject({ id: "x", error: { status: "invalid" } });
     client.close();
   });

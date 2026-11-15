@@ -5,8 +5,10 @@
 //! The server also sends frames of its own, with an `op` and no `id`:
 //! `hello` when the connection opens (its epoch and head seq),
 //! `epoch_changed` just before it closes the connection because the
-//! namespace was restored (contract point 11), and `forbidden` just before
-//! it closes the connection because the token expired or was revoked.
+//! namespace was restored (contract point 11), `forbidden` just before
+//! it closes the connection because the token expired or was revoked, and
+//! the change stream's `change` and `resync` frames, which the reader
+//! routes to their subscriptions (src/stream.rs).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -27,6 +29,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::{ClientError, ErrorStatus, ServerError};
+use crate::stream::{EventSender, StreamEvent, SubscribeRequest, Subscribed, Subscription};
 use crate::types::{
     BatchRequest, BatchResult, BlameRequest, BlameResult, CommitRequest, CommitResult, ListResult,
     LogRequest, LogResult, ReadRequest, ReadResult, RevertRequest, RevokedToken,
@@ -66,6 +69,11 @@ struct Waiters {
     forbidden: Option<Value>,
     /// Receives the `hello` frame; taken when it arrives.
     hello: Option<oneshot::Sender<Hello>>,
+    /// The event channel of each `subscribe` request still waiting for
+    /// its reply, by request id.
+    pending_streams: HashMap<u64, EventSender>,
+    /// The event channel of each live subscription, by subscription id.
+    streams: HashMap<String, EventSender>,
 }
 
 impl Waiters {
@@ -209,6 +217,29 @@ impl Client {
         self.typed_request("revert", args).await
     }
 
+    /// `subscribe { prefix, since_seq?, epoch? }`: the reply, then the
+    /// subscription's events in order (the backlog after `since_seq`, then
+    /// live changes; or a `resync`). The events end when the connection
+    /// does.
+    pub async fn subscribe(&self, request: &SubscribeRequest) -> Result<Subscription, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode subscribe: {error}")))?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let result = self.send_request("subscribe", args, Some(sender)).await?;
+        let subscribed: Subscribed = serde_json::from_value(result).map_err(|error| {
+            ClientError::Protocol(format!("unexpected `subscribe` result: {error}"))
+        })?;
+        Ok(Subscription::new(subscribed, receiver))
+    }
+
+    /// `unsubscribe { subscription_id }`: stops a subscription; its events end.
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<(), ClientError> {
+        self.request("unsubscribe", json!({ "subscription_id": subscription_id }))
+            .await?;
+        self.waiters.lock().unwrap().streams.remove(subscription_id);
+        Ok(())
+    }
+
     /// `token_create`: issues a token (admins only). The result carries the
     /// secret, the only time the server ever returns it.
     pub async fn token_create(
@@ -235,6 +266,17 @@ impl Client {
     /// Sends one request and waits for its reply. `args` must be a JSON
     /// object; its fields go next to `id` and `op` in the frame.
     pub async fn request(&self, op: &str, args: Value) -> Result<Value, ClientError> {
+        self.send_request(op, args, None).await
+    }
+
+    /// Sends one request; `stream` receives the events of the subscription
+    /// a `subscribe` request creates.
+    async fn send_request(
+        &self,
+        op: &str,
+        args: Value,
+        stream: Option<EventSender>,
+    ) -> Result<Value, ClientError> {
         let Value::Object(mut frame) = args else {
             return Err(ClientError::Protocol(
                 "request arguments must be a JSON object".into(),
@@ -245,9 +287,11 @@ impl Client {
         frame.insert("op".into(), json!(op));
 
         let (sender, receiver) = oneshot::channel();
-        self.register(id, sender)?;
+        self.register(id, sender, stream)?;
         if let Err(error) = self.send_frame(frame).await {
-            self.waiters.lock().unwrap().by_id.remove(&id);
+            let mut waiters = self.waiters.lock().unwrap();
+            waiters.by_id.remove(&id);
+            waiters.pending_streams.remove(&id);
             return Err(error);
         }
         match receiver.await {
@@ -271,12 +315,20 @@ impl Client {
             .map_err(|error| ClientError::Protocol(format!("unexpected `{op}` result: {error}")))
     }
 
-    fn register(&self, id: u64, sender: oneshot::Sender<Reply>) -> Result<(), ClientError> {
+    fn register(
+        &self,
+        id: u64,
+        sender: oneshot::Sender<Reply>,
+        stream: Option<EventSender>,
+    ) -> Result<(), ClientError> {
         let mut waiters = self.waiters.lock().unwrap();
         if let Some(reason) = &waiters.closed {
             return Err(waiters.closed_error(reason));
         }
         waiters.by_id.insert(id, sender);
+        if let Some(stream) = stream {
+            waiters.pending_streams.insert(id, stream);
+        }
         Ok(())
     }
 
@@ -314,14 +366,20 @@ async fn read_replies(mut stream: SplitStream<Socket>, waiters: Arc<Mutex<Waiter
     for (_, sender) in std::mem::take(&mut waiters.by_id) {
         let _ = sender.send(Err(waiters.closed_error(&reason)));
     }
+    // Each subscription learns why its events end, then sees the end.
+    for (_, stream) in std::mem::take(&mut waiters.streams) {
+        let _ = stream.send(Err(waiters.closed_error(&reason)));
+    }
+    waiters.pending_streams.clear();
     waiters.closed = Some(reason);
     // Dropping the sender tells `connect` the hello never came.
     waiters.hello = None;
 }
 
-/// Handles one frame: a server event (`hello`, `epoch_changed`), or a reply
-/// for the request with its id. Replies without a known id (a reply to an
-/// unparseable frame has `id: null`) cannot be routed and are dropped.
+/// Handles one frame: a server event (`hello`, `epoch_changed`, a change
+/// stream frame), or a reply for the request with its id. Replies without a
+/// known id (a reply to an unparseable frame has `id: null`) cannot be
+/// routed and are dropped.
 fn handle_frame(waiters: &Mutex<Waiters>, text: &str) {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return;
@@ -333,17 +391,33 @@ fn handle_frame(waiters: &Mutex<Waiters>, text: &str) {
     let Some(id) = frame.get("id").and_then(Value::as_u64) else {
         return;
     };
-    let Some(sender) = waiters.lock().unwrap().by_id.remove(&id) else {
+    let mut waiters = waiters.lock().unwrap();
+    let Some(sender) = waiters.by_id.remove(&id) else {
         return;
     };
-    let _ = sender.send(reply_of(frame));
+    let reply = reply_of(frame);
+    // A subscription's route must exist before the next frame is read: the
+    // backlog follows its reply immediately.
+    if let Some(stream) = waiters.pending_streams.remove(&id) {
+        let subscription_id = reply
+            .as_ref()
+            .ok()
+            .and_then(|result| result.get("subscription_id"))
+            .and_then(Value::as_str);
+        if let Some(subscription_id) = subscription_id {
+            waiters.streams.insert(subscription_id.to_string(), stream);
+        }
+    }
+    let _ = sender.send(reply);
 }
 
-/// `{"op": "hello", ...}` or `{"op": "epoch_changed", "epoch"}`; other
-/// events are ignored.
+/// `{"op": "hello", ...}`, `{"op": "epoch_changed", "epoch"}`,
+/// `{"op": "forbidden"}`, or a change stream frame; other events are
+/// ignored.
 fn handle_event(waiters: &Mutex<Waiters>, frame: Value) {
     let mut waiters = waiters.lock().unwrap();
     match frame.get("op").and_then(Value::as_str) {
+        Some("change") | Some("resync") => route_stream_event(&waiters, frame),
         Some("hello") => {
             if let (Some(sender), Ok(hello)) =
                 (waiters.hello.take(), serde_json::from_value::<Hello>(frame))
@@ -358,6 +432,24 @@ fn handle_event(waiters: &Mutex<Waiters>, frame: Value) {
             waiters.forbidden = Some(frame);
         }
         _ => {}
+    }
+}
+
+/// Sends a change to each subscription it names, a resync to its one
+/// subscription. Frames for unknown subscriptions (just unsubscribed) are
+/// dropped.
+fn route_stream_event(waiters: &Waiters, frame: Value) {
+    let Ok(event) = serde_json::from_value::<StreamEvent>(frame) else {
+        return;
+    };
+    let targets: Vec<&String> = match &event {
+        StreamEvent::Change(change) => change.subscriptions.iter().collect(),
+        StreamEvent::Resync(resync) => vec![&resync.subscription_id],
+    };
+    for id in targets {
+        if let Some(stream) = waiters.streams.get(id) {
+            let _ = stream.send(Ok(event.clone()));
+        }
     }
 }
 
@@ -557,6 +649,83 @@ mod tests {
             Client::connect(&url, "test", "token").await,
             Err(ClientError::Transport(_))
         ));
+    }
+
+    /// A server that answers one `subscribe` and, in the same burst, sends
+    /// its backlog, a change for an unknown subscription, a live change,
+    /// then closes the connection.
+    async fn streaming_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_hello(&mut socket, 1).await;
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                return;
+            };
+            let request: Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(request["op"], "subscribe");
+            assert_eq!(request["since_seq"], 3);
+            let frames = [
+                json!({"id": request["id"], "result": {"subscription_id": "s1", "prefix": "data/", "epoch": 1, "head_seq": 5, "backlog": 1}}),
+                change_frame(&["s1"], 5),
+                change_frame(&["someone-else"], 6),
+                change_frame(&["s1", "s2"], 7),
+            ];
+            for frame in frames {
+                socket.send(Message::text(frame.to_string())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+        format!("ws://{address}")
+    }
+
+    fn change_frame(subscriptions: &[&str], seq: u64) -> Value {
+        json!({
+            "op": "change", "subscriptions": subscriptions, "seq": seq, "epoch": 1,
+            "author": "bot", "kind": "agent", "message": "", "created_at": 0, "reverts_seq": null,
+            "files": [{"path": "data/a.json", "version": seq, "deleted": false, "content_hash": "h"}],
+        })
+    }
+
+    #[tokio::test]
+    async fn subscription_gets_backlog_then_live_changes_then_the_end() {
+        let url = streaming_server().await;
+        let client = Client::connect(&url, "test", "token").await.unwrap();
+        let request = SubscribeRequest {
+            prefix: "data".into(),
+            since_seq: Some(3),
+            epoch: Some(1),
+        };
+        let mut subscription = client.subscribe(&request).await.unwrap();
+        assert_eq!(subscription.subscribed.subscription_id, "s1");
+        assert_eq!(subscription.subscribed.backlog, 1);
+
+        let mut seqs = Vec::new();
+        let ending = loop {
+            match subscription.next().await {
+                Some(Ok(StreamEvent::Change(change))) => seqs.push(change.seq),
+                Some(Ok(StreamEvent::Resync(resync))) => panic!("unexpected {resync:?}"),
+                Some(Err(error)) => break error,
+                None => panic!("the stream ended without a reason"),
+            }
+        };
+        assert_eq!(seqs, [5, 7]);
+        assert!(matches!(ending, ClientError::Transport(_)));
+        assert!(subscription.next().await.is_none());
+    }
+
+    #[test]
+    fn stream_events_parse_by_op() {
+        let resync = json!({"op": "resync", "subscription_id": "s1", "reason": "epoch_changed", "epoch": 2, "head_seq": 9});
+        let parsed: StreamEvent = serde_json::from_value(resync.clone()).unwrap();
+        assert!(matches!(&parsed, StreamEvent::Resync(r) if r.reason == "epoch_changed"));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), resync);
+
+        let change = change_frame(&["s1"], 4);
+        let parsed: StreamEvent = serde_json::from_value(change.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), change);
     }
 
     async fn send_hello(socket: &mut WebSocketStream<TcpStream>, epoch: u64) {

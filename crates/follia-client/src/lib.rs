@@ -11,11 +11,15 @@
 mod admin;
 mod client;
 mod error;
+mod stream;
 mod types;
 
 pub use admin::{create_namespace, NamespaceCreated};
 pub use client::{Client, Hello};
 pub use error::{ClientError, ErrorStatus, ServerError};
+pub use stream::{
+    Change, ChangedFile, Resync, StreamEvent, SubscribeRequest, Subscribed, Subscription,
+};
 pub use types::{
     BatchItem, BatchOutput, BatchRequest, BatchResult, BlameRequest, BlameResult, BlamedLine,
     CommitRequest, CommitResult, CommittedFile, IssuedToken, ListEntry, ListResult, LogCommit,

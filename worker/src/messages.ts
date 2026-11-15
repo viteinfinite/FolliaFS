@@ -10,11 +10,13 @@ import { staticIdentities } from "./auth";
 import { checkRequestEpoch } from "./epoch";
 import { batch } from "./ops/batch";
 import { blame } from "./ops/blame";
-import { commit } from "./ops/commit";
+import { commit, type CommitResult } from "./ops/commit";
 import { list } from "./ops/list";
 import { log } from "./ops/log";
 import { read } from "./ops/read";
 import { revert } from "./ops/revert";
+import { subscribe, unsubscribe } from "./subscriptions/ops";
+import type { SubscriptionRegistry } from "./subscriptions/registry";
 import { tokenCreate, tokenList, tokenRevoke } from "./tokens/ops";
 import { type AuthenticatedCaller, type ErrorBody, invalid, isObject, OpError, tooLarge } from "./protocol";
 import type { NamespaceStore } from "./storage";
@@ -31,11 +33,24 @@ export interface MessageContext {
   storage: DurableObjectStorage;
   store: NamespaceStore;
   caller: AuthenticatedCaller;
+  /** The connection the frame arrived on. */
+  connId: string;
+  subscriptions: SubscriptionRegistry;
   /**
    * Filled by `token_revoke`: the tokens whose sockets the namespace closes
    * once the reply has been sent.
    */
   revokedTokenIds: string[];
+  /**
+   * Filled by `commit` and `revert` (not by a replayed retry): the seqs the
+   * namespace announces to subscribers once the reply has been sent.
+   */
+  committedSeqs: number[];
+  /**
+   * Filled by `subscribe`: frames (backlog, resync) sent on this socket
+   * right after the reply, before anything else.
+   */
+  followUps: unknown[];
 }
 
 /** Answers one frame. Never throws: unexpected failures become an `internal` error. */
@@ -69,13 +84,21 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     case "batch":
       return batch(context.store, context.caller, args);
     case "commit":
-      return commit(context.storage, context.store, context.caller, args);
+      return announced(commit(context.storage, context.store, context.caller, args), context);
     case "log":
       return log(context.store, context.caller, args);
     case "blame":
       return blame(context.store, context.caller, args);
     case "revert":
-      return revert(context.storage, context.store, context.caller, args);
+      return announced(revert(context.storage, context.store, context.caller, args), context);
+    case "subscribe": {
+      const subscriber = { connId: context.connId, caller: context.caller };
+      const outcome = subscribe(context.store, context.subscriptions, subscriber, args);
+      context.followUps.push(...outcome.frames);
+      return outcome.result;
+    }
+    case "unsubscribe":
+      return unsubscribe(context.subscriptions, context.connId, args);
     case "token_create":
       return tokenCreate(context.storage.sql, context.caller, args, Date.now(), staticIdentities(context.env));
     case "token_list":
@@ -88,6 +111,14 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     default:
       throw invalid(`unknown op ${JSON.stringify(op)}`);
   }
+}
+
+/** Records a new commit for the change stream; a replayed retry announces nothing. */
+function announced(result: CommitResult, context: MessageContext): CommitResult {
+  if (result.replayed !== true) {
+    context.committedSeqs.push(result.seq);
+  }
+  return result;
 }
 
 /** Parses a frame into its id and the rest of the request. */

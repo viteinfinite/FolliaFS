@@ -13,12 +13,13 @@ use std::time::Duration;
 use clap::Parser;
 use follia_client::ClientError;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 use crate::config::Config;
 use crate::exit::{CliError, EXIT_OK};
 
 /// Longest a command may wait on the server. A commit that times out may
 /// still have landed; the session is not updated, so the agent reads again.
+/// `watch` runs until it is stopped, so it has no timeout.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
@@ -26,10 +27,12 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::from(EXIT_OK),
         Err(error) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&error.to_json()).unwrap_or_default()
-            );
+            if !error.is_reported() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&error.to_json()).unwrap_or_default()
+                );
+            }
             eprintln!("{}", error.hint());
             ExitCode::from(error.exit_code())
         }
@@ -42,7 +45,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
         .enable_all()
         .build()
         .map_err(|error| CliError::Io(format!("cannot start the runtime: {error}")))?;
+    let runs_forever = matches!(cli.command, Command::Watch(_));
     runtime.block_on(async {
+        if runs_forever {
+            return commands::run(cli.command, &config).await;
+        }
         match tokio::time::timeout(COMMAND_TIMEOUT, commands::run(cli.command, &config)).await {
             Ok(outcome) => outcome,
             Err(_) => Err(CliError::Client(ClientError::Transport(format!(

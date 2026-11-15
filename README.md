@@ -39,14 +39,15 @@ The tests use their own tokens, set in `worker/vitest.config.ts`.
 
 ### WebSocket protocol
 
-`GET /v1/ns/:ns/ws` upgrades to a WebSocket. Send the token as `Authorization: Bearer <token>`, or, from browsers and Node's built-in `WebSocket`, as the subprotocol list `follia.v1, follia.token.<token>`. Requests are JSON text frames `{"id": 1, "op": "read" | "list" | "batch" | "commit" | "log" | "blame" | "revert" | "token_create" | "token_list" | "token_revoke", ...}`; replies are `{"id": 1, "result": ...}` or `{"id": 1, "error": {"status": "conflict", ...}}`. `{"op":"ping"}` is answered with `{"op":"pong"}`.
+`GET /v1/ns/:ns/ws` upgrades to a WebSocket. Send the token as `Authorization: Bearer <token>`, or, from browsers and Node's built-in `WebSocket`, as the subprotocol list `follia.v1, follia.token.<token>`. Requests are JSON text frames `{"id": 1, "op": "read" | "list" | "batch" | "commit" | "log" | "blame" | "revert" | "subscribe" | "unsubscribe" | "token_create" | "token_list" | "token_revoke", ...}`; replies are `{"id": 1, "result": ...}` or `{"id": 1, "error": {"status": "conflict", ...}}`. `{"op":"ping"}` is answered with `{"op":"pong"}` by the runtime, without waking the Durable Object (send it every 30 s or so to keep idle connections open through proxies).
 
-- The first frame on a socket is `{"op": "hello", "epoch": N, "head_seq": M}`. Results of `read`, `list` and `commit` carry the `epoch`.
+- The first frame on a socket is `{"op": "hello", "epoch": N, "head_seq": M}`. Results of `read`, `list` and `commit` carry the `epoch`; `read` and `list` also carry the `head_seq` they were read at.
 - `commit` needs an `idempotency_key` (1 to 128 printable ASCII characters). Resending the same commit with the same key within 24 hours returns the first result with `"replayed": true`; the same key with a different payload is `invalid` (`details: ["idempotency_key_reused"]`). Failed commits are not remembered.
 - `read` takes `paths` as strings or `{"path", "if_hash"?, "since_version"?}`, and an optional `at_seq`. `if_hash` answers `{"status": "not_modified", "version", "content_hash"}` when the content is unchanged; `since_version` answers `{"version", "content_hash", "base_version", "diff"}` when the diff is under 40% of the file (and `not_modified` at the same version); `at_seq` reads every file as of that commit, or fails with `snapshot_expired` below the history floor or from another epoch.
 - `log {path? | prefix?, before_seq?, limit?}` lists commits newest first (`seq, author, kind, message, created_at, reverts_seq` and the `files` each changed: `path, version, deleted`; at most 100 per commit, then `files_truncated`), filtered to commits touching the path or prefix. Default limit 50, at most 500; pass `next_before_seq` back as `before_seq` for the next page (null on the last page). Commits below `history_floor_seq` (in the result) are not listed.
 - `blame {path, at_seq?}` returns each line of the live file (or the file at `at_seq`) with the `seq`, `author` and `created_at` of the commit that introduced it. History starts at the file's latest creation and walks at most 200 versions (16 MiB), back to the version live at the history floor; when it stops earlier, older lines are attributed to the oldest version walked and `truncated` is true.
 - `revert {seq, paths?, message?, idempotency_key}` is a commit (the caller's `kind`, default message `Revert #<seq>`, `reverts_seq: <seq>` in the result and in `log`) that puts each path commit `seq` changed (or only `paths`) back as it was just before `seq`, deleting paths `seq` created. Each path must still be at the version `seq` produced (for a path `seq` deleted: still that same tombstone, not a newer one), else a normal `conflict` with a diff (for a deleted path: `diff` null, and the commits since its tombstone). Idempotency, permissions and limits are those of `commit`. An unknown `seq` is `not_found` (`{"status", "message", "seq"}`); a `seq` whose previous state is below the history floor is `snapshot_expired`; `paths` the commit did not touch are `invalid` (listed in `details`).
+- **Change stream.** `subscribe {prefix, since_seq?, epoch?}` (prefix normalized like `list`; `""` is the whole namespace; read-only tokens may subscribe) replies `{subscription_id, prefix, epoch, head_seq, backlog}`. With `since_seq`, the reply is followed by `backlog` change frames, one per commit in `(since_seq, head_seq]` that touched the prefix, oldest first; then live frames follow for every later commit, never out of order, never twice, with no gap. One commit gives one frame per socket, `{"op": "change", "subscriptions": [ids], seq, epoch, author, kind, message, created_at, reverts_seq, "files": [{path, version, deleted, content_hash}]}`, listing only the files under a matching subscription's prefix and inside the token's globs (no frame when none is left; at most 500 files, then `files_truncated`). Frames carry no content: read what you need (`if_hash` and `since_version` keep it cheap). When the backlog cannot be served, `{"op": "resync", subscription_id, reason, epoch, head_seq}` follows the reply instead (`reason`: `epoch_changed` when `epoch` is not the current one, `below_history_floor`, `ahead_of_head`, or `backlog_too_large` past 1000 commits); the subscription stays live from `head_seq`, so re-read and carry on. At most 32 subscriptions per socket. `unsubscribe {subscription_id}` stops one (`not_found` for an id this socket does not hold). Subscriptions live in SQLite (they survive hibernation) and go with their socket: closed, refused (expired or revoked token), or closed by an epoch change. To resume after a reconnect, subscribe again with the last seq you processed and the epoch you saw.
 - Any request may carry the `epoch` it was made in; from an old epoch it fails with `{"status": "epoch_changed", "epoch": <current>}`.
 - `regex_replace` may pass `"expect": "any"` to replace in whatever version is current; refused (`invalid`) for agent tokens. Every other op needs a version or `"absent"`.
 - Token ops, for admins of the namespace: `token_create {name, kind, access?, paths?, admin?, expires_in}` returns the token with its secret (`"token": "fol_…"`), the only time it is shown; `token_list {}` lists tokens without secrets, with a `status` (`active`, `expired`, `revoked`); `token_revoke {token_id}` revokes one. An admin token covers every path with write access; a token issued by an issued token cannot outlive it; a name is never reused in a namespace (revoked and expired tokens included) and never equals a static token's identity.
@@ -67,6 +68,19 @@ AGENT_TOKEN=dev-agent-token HUMAN_TOKEN=dev-human-token node scripts/ws-demo.mjs
 ```
 
 It shows a human edit winning over a stale agent edit (the agent gets a conflict with a diff and the human's commit), then a two-file commit with a stale read precondition writing nothing. `FOLLIA_URL` (default `ws://localhost:8787`) and `FOLLIA_NS` (default `demo`) override the target. Each run writes under its own `demo-<timestamp>/` folder.
+
+`examples/backend.mjs` is UC5, a Node backend on the TS client (`packages/client-ts`): it reads `data/prices.json` with its version, then prints every change under `data/` live and re-reads the changed files:
+
+```sh
+(cd packages/client-ts && pnpm install && pnpm build)
+FOLLIA_TOKEN=dev-reader-token node examples/backend.mjs
+```
+
+`scripts/watch-e2e.sh` checks the change stream across a server restart: it starts its own server (port 8799, state in a temporary directory, so a `pnpm dev` on 8787 is left alone), runs `follia watch data/` and `examples/backend.mjs`, commits with the CLI, restarts the server and commits again before the watchers reconnect, and checks that both printed every commit seq exactly once, in order. It stops every process it started.
+
+```sh
+scripts/watch-e2e.sh
+```
 
 `scripts/build-wasm.sh` compiles `crates/follia-wasm` and writes the wasm-bindgen output to `worker/src/wasm/pkg/` (generated, not committed). `wasm-opt` is not part of the build yet. After changing `wrangler.jsonc`, run `pnpm types` to regenerate `worker-configuration.d.ts`.
 
@@ -91,6 +105,25 @@ open http://localhost:8787/site/demo/deck/         # path mode, for browsers tha
 scripts/gate-demo.sh          # ROUNDS=8 for a longer run
 ```
 
+## TS client
+
+`packages/client-ts` (`@follia/client`) is for Node backends (22+) and browsers: ESM, no runtime dependencies, the global `WebSocket`, the token sent as the `follia.token.<token>` subprotocol.
+
+```js
+import { connect, ConflictError } from "@follia/client";
+
+const client = await connect({ url: "ws://localhost:8787", namespace: "demo", token });
+const { files, head_seq } = await client.read(["data/prices.json"]);
+await client.commit({ ops: [{ op: "write", path: "data/prices.json", content, expect: files[0].version }] });
+const subscription = await client.subscribe("data/", {
+  sinceSeq: head_seq,                                 // miss nothing after the read
+  onChange: (change) => console.log(change.seq, change.files),
+  onResync: (resync) => reloadEverything(),          // changes could not be replayed
+});
+```
+
+`read`, `list`, `batch`, `log`, `commit`, `subscribe` and `request(op, args)` for anything else. Requests are pipelined. Server errors are typed (`ConflictError`, `InvalidError`, `ForbiddenError`, `NotFoundError`, `EpochChangedError`, …) and carry the server's body in `error.body`; a lost connection is a `TransportError`. `commit` generates an idempotency key when there is none and, after a transport failure, resends once with the same key. The client reconnects on its own with backoff (250 ms doubling to 5 s, with jitter); requests made meanwhile wait, and every subscription is sent again from the last seq it delivered, so no change is missed or repeated. After an epoch change (`epoch_changed` closes the socket) the subscriptions come back with their old epoch and get `onResync`. A refused token stops the client and calls `onClose`. Develop it with `pnpm install`, `pnpm typecheck`, `pnpm test` (vitest against a fake server) and `pnpm build` (to `dist/`).
+
 ## CLI
 
 `follia` reads, lists and commits against a namespace. It is built for shell agents (Claude Code, Codex) as much as for people: every command prints one JSON document on stdout, multi-line text goes on stdin, and a conflict exits with code 3 and a diff.
@@ -107,6 +140,8 @@ cargo install --path crates/follia-cli   # installs `follia`
 | `FOLLIA_SESSION` | `--session` | Session state file; give each agent session its own |
 
 Commands: `namespace create` (static admin token; exits 0 when it exists), `token create --name N --kind agent|human|backend [--read-only] [--path GLOB ...] [--admin] [--expires-in 30d]` (prints the token with its secret, once), `token list`, `token revoke ID` (admin tokens; others exit 5), `read <path>...` (`--raw` for one file: content on stdout, `{path, version, content_hash, kind}` on stderr; `--at-seq N` for a snapshot; for one path, `--if-hash H` for `not_modified` when unchanged and `--since V` for a diff from version V), `list [prefix]`, `write <path>` (content on stdin, byte for byte; `--create` to create), `edit <path>` (`--old`/`--new`, or `{"old", "new"}` on stdin), `regex <path>` (`--pattern`/`--replacement`/`--expect-matches`, or the same as JSON on stdin; `--any-version` for `expect: "any"`, refused for agents), `patch <path>` (JSON Patch on stdin), `mv <from> <to>` (`--overwrite`), `mv-dir <from> <to>`, `rm <path>`, and `commit` (`{"ops", "reads"?, "folders"?, "message"?}` on stdin; `--idempotency-key K` to make a scripted commit safe to rerun). Write commands take `-m` for the message, `--expect <N|absent>` to override the base version, and `--no-read-set`.
+
+Change stream: `watch [PREFIX] [--since SEQ]` prints one compact JSON line per commit under the prefix (the server's `change` frame) and flushes it, until stopped. It reconnects on its own with backoff (250 ms to 5 s) and subscribes again from the last seq it printed, so a server restart or a network drop costs no line and repeats none. It stops when it can no longer promise that: a `resync` line exits 3 (read again, then watch from its `head_seq`), as does `{"op": "epoch_changed", "epoch"}` when the namespace is restored; a refused token prints the error and exits 5. `watch` uses no session file and has no timeout.
 
 Audit and undo: `log [PATH] [--prefix P] [--before SEQ] [--limit N]` (newest first; page with `--before <next_before_seq>`), `blame PATH [--at-seq N] [--text]` (JSON, or `seq author | line` per line with `--text`), and `revert SEQ [--path P ...] [-m M] [--idempotency-key K]`. `log` and `blame` record nothing in the session. `revert` is sent like a commit (one resend with the same key if the connection drops) and exits like one: 3 when a path changed after `SEQ` (with the diff), 4 for an unknown `SEQ` (`not_found`), history below the floor (`snapshot_expired`) or a `--path` the commit did not touch. A successful revert records the new versions as seen; it does not attach or clear the read set.
 
@@ -127,4 +162,4 @@ EOF
 echo $?                               # 0, or 3 with a diff if someone changed the file since v1
 ```
 
-On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder, idempotent retries, snapshot, conditional and delta reads, log, blame and revert, and an epoch bump) against `pnpm dev`.
+On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder, idempotent retries, snapshot, conditional and delta reads, log, blame and revert, tokens and schemas, `watch`, and an epoch bump) against `pnpm dev`.

@@ -92,6 +92,13 @@ export interface TokenNotFound {
   token_id: string;
 }
 
+/** `unsubscribe` named a subscription this connection does not hold. */
+export interface SubscriptionNotFound {
+  status: "not_found";
+  message: string;
+  subscription_id: string;
+}
+
 /** The `error` of a response: a core error, possibly enriched, or a protocol-level error. */
 export type ErrorBody =
   | FolliaError
@@ -101,6 +108,7 @@ export type ErrorBody =
   | SnapshotExpired
   | CommitNotFound
   | TokenNotFound
+  | SubscriptionNotFound
   | InternalError;
 
 /**

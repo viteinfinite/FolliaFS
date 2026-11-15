@@ -59,6 +59,12 @@ export interface CommitFile {
   deleted: boolean;
 }
 
+/** A version of a path produced by one commit, with its content hash. */
+export interface ChangedFile extends CommitFile {
+  /** Null for a tombstone. */
+  content_hash: string | null;
+}
+
 /** One version of a path, newest first, as walked by `blame`. */
 export type HistoryVersion = {
   version: number;
@@ -402,6 +408,25 @@ export class NamespaceStore {
       )
       .toArray()
       .map((row) => ({ path: row.path, version: row.version, deleted: row.deleted !== 0 }));
+  }
+
+  /**
+   * Every file commit `seq` changed, in path order, with its content hash
+   * (null for a tombstone): what a change frame lists (src/subscriptions/).
+   */
+  changedFiles(seq: number): ChangedFile[] {
+    return this.sql
+      .exec<{ path: string; version: number; content_hash: string | null }>(
+        "SELECT path, version, content_hash FROM file_versions WHERE commit_seq = ? ORDER BY path",
+        seq,
+      )
+      .toArray()
+      .map((row) => ({
+        path: row.path,
+        version: row.version,
+        deleted: row.content_hash === null,
+        content_hash: row.content_hash,
+      }));
   }
 
   /** The `commits` row of one seq, without its epoch. */

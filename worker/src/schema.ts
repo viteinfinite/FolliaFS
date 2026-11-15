@@ -152,8 +152,29 @@ function addTokens(sql: SqlStorage): void {
   sql.exec("ALTER TABLE connections ADD COLUMN expires_at INTEGER");
 }
 
+/**
+ * Version 5: change-stream subscriptions (CP9, src/subscriptions/).
+ *
+ * A socket's subscriptions live here, keyed by its connection, so they
+ * survive hibernation: the attachment only holds the `conn_id` (spec
+ * "Architecture" → state that survives hibernation). Rows go with their
+ * connection (socket close or error, revocation, expiry, epoch change).
+ * `prefix` is normalized ("" for the whole namespace).
+ */
+function addSubscriptions(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE subscriptions (
+      conn_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      prefix TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (conn_id, id)
+    ) STRICT, WITHOUT ROWID
+  `);
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
-const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport, addTokens];
+const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport, addTokens, addSubscriptions];
 
 /** The schema version a fully migrated namespace is at. */
 export const SCHEMA_VERSION = MIGRATIONS.length;

@@ -6,14 +6,17 @@
 import { clearIdempotency } from "./idempotency";
 import { invalid, OpError } from "./protocol";
 import type { NamespaceStore } from "./storage";
+import { clearSubscriptions } from "./subscriptions/registry";
 
 /**
  * Clears the state that belonged to the previous epoch. Runs inside the
- * transaction that sets the new `meta.epoch`. Idempotency keys go now;
- * live sessions (CP14) and leases (CP10) will be cleared here too.
+ * transaction that sets the new `meta.epoch`, which also closes every
+ * socket. Idempotency keys and subscriptions go now; live sessions (CP14)
+ * and leases (CP10) will be cleared here too.
  */
 export function onEpochChanged(sql: SqlStorage): void {
   clearIdempotency(sql);
+  clearSubscriptions(sql);
 }
 
 /**
@@ -23,12 +26,14 @@ export function onEpochChanged(sql: SqlStorage): void {
  * point 8), with `epoch_changed` otherwise.
  */
 export function checkRequestEpoch(request: Record<string, unknown>, store: NamespaceStore): void {
-  const { epoch } = request;
-  if (epoch === undefined) {
+  // `subscribe` answers an old epoch with a `resync` frame instead, and
+  // stays subscribed (src/subscriptions/ops.ts).
+  if (request.op === "subscribe") {
     return;
   }
-  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch)) {
-    throw invalid("`epoch` must be an integer");
+  const epoch = parseEpochArg(request.epoch);
+  if (epoch === undefined) {
+    return;
   }
   const current = store.epoch();
   if (epoch === current) {
@@ -38,6 +43,17 @@ export function checkRequestEpoch(request: Record<string, unknown>, store: Names
     throw snapshotExpired(store, `at_seq was taken in epoch ${epoch}; the namespace is now at epoch ${current}`);
   }
   throw new OpError({ status: "epoch_changed", epoch: current });
+}
+
+/** A request's `epoch`: undefined when absent, `invalid` unless an integer. */
+export function parseEpochArg(epoch: unknown): number | undefined {
+  if (epoch === undefined) {
+    return undefined;
+  }
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch)) {
+    throw invalid("`epoch` must be an integer");
+  }
+  return epoch;
 }
 
 /** The error for a snapshot read that can no longer be served. */

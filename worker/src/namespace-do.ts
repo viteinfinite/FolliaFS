@@ -14,6 +14,12 @@
 // frame; revoking a token closes its sockets. A refused socket gets a
 // `{"op":"forbidden","message"}` frame, then close code 4003.
 //
+// Change stream (src/subscriptions/): a socket may subscribe to prefixes;
+// after each commit, every subscribed socket gets one `change` frame
+// listing the files it may see. Subscriptions live in SQLite, so they
+// survive hibernation; heartbeats (`{"op":"ping"}`) are answered by the
+// runtime without waking the object.
+//
 // Epochs (contract point 11): once per instance, before handling anything,
 // the object asks the control plane for its namespace's epoch and adopts it
 // if it differs from `meta.epoch`. The constructor does it when the
@@ -43,6 +49,8 @@ import { ALL_PATHS, type AuthenticatedCaller, isObject } from "./protocol";
 import { hasSchema, migrate } from "./schema";
 import { assetSeqs, type AssetSeqs, currentSiteFile, type CurrentSiteFile, snapshotFile, type SnapshotFile } from "./site/queries";
 import { NamespaceStore } from "./storage";
+import { publishCommit } from "./subscriptions/publish";
+import { SubscriptionRegistry } from "./subscriptions/registry";
 import { resolveIssuedToken } from "./tokens/resolve";
 
 /** What `GET /v1/ns/:ns/_info` reports about a namespace. */
@@ -78,6 +86,8 @@ export interface CreateResult {
 
 export class NamespaceDO extends DurableObject<Env> {
   private readonly store: NamespaceStore;
+  /** Subscriptions of the open sockets: SQLite, with an index loaded on first use. */
+  private readonly subscriptions: SubscriptionRegistry;
   /** True once this instance has compared its epoch with the control plane's. */
   private epochChecked = false;
   /** True once the namespace has been created: its database has a schema. */
@@ -86,6 +96,7 @@ export class NamespaceDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new NamespaceStore(ctx.storage.sql, new ContentCache());
+    this.subscriptions = new SubscriptionRegistry(ctx.storage.sql);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     ctx.blockConcurrencyWhile(async () => {
       // Reading sqlite_master writes nothing: an object that was never
@@ -249,14 +260,35 @@ export class NamespaceDO extends DurableObject<Env> {
       storage: this.ctx.storage,
       store: this.store,
       caller: connection.caller,
+      connId: attachment.conn_id,
+      subscriptions: this.subscriptions,
       revokedTokenIds: [],
+      committedSeqs: [],
+      followUps: [],
     };
     const response = handleFrame(message, context);
+    // Everything up to the `await` below runs in one synchronous turn: the
+    // reply, a subscription's backlog, then the change frames of a commit,
+    // with no other message or commit in between.
     ws.send(JSON.stringify(response));
+    for (const frame of context.followUps) {
+      ws.send(JSON.stringify(frame));
+    }
+    for (const seq of context.committedSeqs) {
+      this.publish(seq);
+    }
     for (const tokenId of context.revokedTokenIds) {
       this.closeSocketsOf(tokenId);
     }
     await armAlarm(this.ctx.storage);
+  }
+
+  /** Sends the change frame of commit `seq` to every subscribed socket. */
+  private publish(seq: number): void {
+    const outcome = publishCommit(this.store, this.subscriptions, this.ctx.getWebSockets(), seq, Date.now());
+    for (const ws of outcome.expired) {
+      this.refuse(ws, "this token has expired");
+    }
   }
 
   /** Runs the alarm tasks that are due, then sets the alarm for the next one. */
@@ -277,10 +309,12 @@ export class NamespaceDO extends DurableObject<Env> {
     this.forget(ws);
   }
 
+  /** Forgets a socket's connection and, with it, its subscriptions. */
   private forget(ws: WebSocket): void {
     const attachment = attachmentOf(ws);
     if (attachment !== undefined) {
       closeConnection(this.ctx.storage.sql, attachment.conn_id);
+      this.subscriptions.removeConnection(attachment.conn_id);
     }
   }
 
@@ -348,6 +382,8 @@ export class NamespaceDO extends DurableObject<Env> {
       onEpochChanged(storage.sql);
       storage.sql.exec("DELETE FROM connections");
     });
+    // onEpochChanged cleared the subscriptions table under the registry.
+    this.subscriptions.invalidate();
     const notice = JSON.stringify({ op: "epoch_changed", epoch });
     for (const ws of this.ctx.getWebSockets()) {
       ws.send(notice);

@@ -77,6 +77,10 @@ pub enum Command {
     /// Create the namespace (static admin token only).
     #[command(subcommand)]
     Namespace(NamespaceCommand),
+    /// Print one JSON line per commit under a prefix, live, until stopped.
+    /// Reconnects on its own without gaps or duplicates; exits 3 on resync
+    /// or epoch_changed (read again), 5 when the token is refused.
+    Watch(WatchArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -350,6 +354,16 @@ pub struct BlameArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Folder prefix to watch (default: the whole namespace).
+    pub prefix: Option<String>,
+
+    /// Print the commits after seq N first (default: only new commits).
+    #[arg(long, value_name = "N")]
+    pub since: Option<u64>,
+}
+
+#[derive(Debug, Args)]
 pub struct RevertArgs {
     /// The seq of the commit to undo (see `follia log`).
     pub seq: u64,
@@ -451,6 +465,24 @@ mod tests {
         };
         assert_eq!(args.seq, 7);
         assert_eq!(args.paths, ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn watch_takes_an_optional_prefix_and_since() {
+        let parsed = Cli::try_parse_from(["follia", "watch", "data/", "--since", "12"]).unwrap();
+        let Command::Watch(args) = parsed.command else {
+            panic!("expected watch");
+        };
+        assert_eq!(args.prefix.as_deref(), Some("data/"));
+        assert_eq!(args.since, Some(12));
+        let parsed = Cli::try_parse_from(["follia", "watch"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Watch(WatchArgs {
+                prefix: None,
+                since: None
+            })
+        ));
     }
 
     #[test]
