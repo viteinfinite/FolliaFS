@@ -1,7 +1,7 @@
 //! The single-operation write commands: each builds one op whose base
 //! version comes from the session (see `SessionState::resolve_expect`).
 
-use follia_core::{normalize_prefix, Expect, Op};
+use follia_core::{normalize_prefix, Expect, Op, RegexExpect};
 
 use super::commit::PlannedCommit;
 use crate::cli::{
@@ -49,7 +49,11 @@ pub fn edit(args: EditArgs, state: &SessionState) -> Result<PlannedCommit, CliEr
 
 /// `follia regex <path>`: flags, or `{"pattern", "replacement", "expect_matches"?}` on stdin.
 pub fn regex(args: RegexArgs, state: &SessionState) -> Result<PlannedCommit, CliError> {
-    let expect = state.resolve_expect(&args.path, args.flags.expect)?;
+    let expect = if args.any_version {
+        RegexExpect::Any
+    } else {
+        RegexExpect::Expect(state.resolve_expect(&args.path, args.flags.expect)?)
+    };
     let (pattern, replacement, stdin_matches) = match (args.pattern, args.replacement) {
         (Some(pattern), Some(replacement)) => (pattern, replacement, None),
         _ => {
@@ -63,7 +67,6 @@ pub fn regex(args: RegexArgs, state: &SessionState) -> Result<PlannedCommit, Cli
         replacement,
         expect: Some(expect),
         expect_matches: args.expect_matches.or(stdin_matches),
-        unchecked: false,
     };
     Ok(single(
         op,

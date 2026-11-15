@@ -15,9 +15,12 @@ import {
   decode_blob,
   encode_blob,
   evaluate_commit,
+  globs_cover_prefix,
   initSync,
+  normalize_glob,
   normalize_path,
   normalize_prefix,
+  paths_visible,
   revert_payload_hash,
   unified_diff,
 } from "./wasm/pkg/follia_wasm.js";
@@ -81,6 +84,29 @@ export function normalizePath(raw: string): CoreResult<string> {
 /** Normalizes a folder prefix: it ends in "/", and the root prefix is "". */
 export function normalizePrefix(raw: string): CoreResult<string> {
   return parseResult(callCore(() => normalize_prefix(raw)));
+}
+
+/** Checks and normalizes a path glob (crates/follia-core/src/glob.rs). */
+export function normalizeGlob(raw: string): CoreResult<string> {
+  return parseResult(callCore(() => normalize_glob(raw)));
+}
+
+/** For each path, whether it matches one of `globs`, in one call. */
+export function pathsVisible(globs: string[], paths: string[]): boolean[] {
+  const result = parseResult<boolean[]>(callCore(() => paths_visible(JSON.stringify(globs), JSON.stringify(paths))));
+  if ("err" in result) {
+    throw new Error("paths_visible rejected its arguments");
+  }
+  return result.ok;
+}
+
+/** Whether every path under `prefix` matches one of `globs` (false may mean "check each path"). */
+export function globsCoverPrefix(globs: string[], prefix: string): boolean {
+  const result = parseResult<boolean>(callCore(() => globs_cover_prefix(JSON.stringify(globs), prefix)));
+  if ("err" in result) {
+    throw new Error("globs_cover_prefix rejected its arguments");
+  }
+  return result.ok;
 }
 
 /** Blob bytes as stored in the `blobs` table. */

@@ -16,6 +16,7 @@ import {
   parseIdempotencyKey,
   storeCommit,
 } from "../idempotency";
+import { PathScope } from "../path-scope";
 import { type AuthenticatedCaller, forbidden, invalid, isObject, OpError, tooLarge } from "../protocol";
 import { loadCommitState } from "../state-loader";
 import type { NamespaceStore } from "../storage";
@@ -98,7 +99,10 @@ export function runCommit(
   caller: AuthenticatedCaller,
   job: CommitJob,
 ): CommitResult {
-  const coreCaller: Caller = { identity: caller.identity, kind: caller.kind, admin: caller.admin };
+  // The core enforces the caller's globs and the `.follia/` admin rule on
+  // every path the commit touches or reads (crates/follia-core/src/commit.rs).
+  const coreCaller: Caller = { identity: caller.identity, kind: caller.kind, admin: caller.admin, paths: caller.paths };
+  const pathScope = PathScope.of(caller);
 
   return storage.transactionSync((): CommitResult => {
     const now = Date.now();
@@ -120,7 +124,7 @@ export function runCommit(
     if ("err" in evaluated) {
       // Throwing also rolls the transaction back, though nothing was written.
       // Failed commits are not stored: a retry is evaluated again.
-      throw new OpError(enrichError(store, evaluated.err));
+      throw new OpError(enrichError(store, pathScope, evaluated.err));
     }
     const result = applyPlan(store, caller, job.revertsSeq, input.message, state, evaluated.ok);
     storeCommit(storage.sql, scope, job.payloadHash, result, now);

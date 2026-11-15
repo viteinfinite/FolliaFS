@@ -6,8 +6,10 @@ mod blame;
 mod commit;
 mod list;
 mod log;
+mod namespace;
 mod read;
 mod revert;
+mod token;
 mod write;
 
 use follia_client::{Client, ClientError, ServerError};
@@ -41,6 +43,8 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
         Command::Log(args) => return log::run(config, session, args).await,
         Command::Blame(args) => return blame::run(config, session, args).await,
         Command::Revert(args) => return revert::run(config, session, args).await,
+        Command::Token(command) => return token::run(config, session, command).await,
+        Command::Namespace(command) => return namespace::run(config, command).await,
         Command::Write(args) => write::write(args, &session.state)?,
         Command::Edit(args) => write::edit(args, &session.state)?,
         Command::Regex(args) => write::regex(args, &session.state)?,

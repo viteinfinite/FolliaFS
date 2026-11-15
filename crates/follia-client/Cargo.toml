@@ -2,7 +2,7 @@
 name = "follia-client"
 version = "0.1.0"
 edition = "2021"
-description = "Native async Follia client: one pipelined WebSocket per namespace, typed read, list, batch, commit, log, blame and revert."
+description = "Native async Follia client: one pipelined WebSocket per namespace, typed read, list, batch, commit, log, blame, revert and token ops; namespace creation over HTTP."
 license = "UNLICENSED"
 publish = false
 
@@ -17,7 +17,11 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "net", "sync"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# The one HTTP call (namespace creation, src/admin.rs): a small blocking
+# client, run on tokio's blocking pool. rustls with ring and the webpki
+# roots, like the WebSocket client.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }

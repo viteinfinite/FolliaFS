@@ -6,6 +6,8 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::glob::{any_glob_matches, ALL_PATHS};
+
 /// The version a write was based on: a version number, or `absent` for a
 /// create (contract points 2 and 4).
 ///
@@ -61,6 +63,61 @@ impl Visitor<'_> for ExpectVisitor {
     }
 }
 
+/// The base version of a `regex_replace`: like [`Expect`], or `any` to
+/// replace in whatever version is current (contract point 2: the opt-out,
+/// refused for agents).
+///
+/// JSON form: `5`, `"absent"` or `"any"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegexExpect {
+    Expect(Expect),
+    /// No version check: the replacement applies to the current content.
+    Any,
+}
+
+impl Serialize for RegexExpect {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            RegexExpect::Expect(expect) => expect.serialize(serializer),
+            RegexExpect::Any => serializer.serialize_str("any"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RegexExpect {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RegexExpectVisitor)
+    }
+}
+
+struct RegexExpectVisitor;
+
+impl Visitor<'_> for RegexExpectVisitor {
+    type Value = RegexExpect;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a version number, \"absent\" or \"any\"")
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<RegexExpect, E> {
+        ExpectVisitor.visit_u64(value).map(RegexExpect::Expect)
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<RegexExpect, E> {
+        ExpectVisitor.visit_i64(value).map(RegexExpect::Expect)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<RegexExpect, E> {
+        if value == "any" {
+            return Ok(RegexExpect::Any);
+        }
+        if value == "absent" {
+            return Ok(RegexExpect::Expect(Expect::Absent));
+        }
+        Err(E::invalid_value(de::Unexpected::Str(value), &self))
+    }
+}
+
 /// One row of the `files` table, tombstones included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileState {
@@ -106,13 +163,11 @@ pub enum Op {
         path: String,
         pattern: String,
         replacement: String,
+        /// `"any"` opts out of the version check; refused for agents.
         #[serde(default)]
-        expect: Option<Expect>,
+        expect: Option<RegexExpect>,
         #[serde(default)]
         expect_matches: Option<usize>,
-        /// Opt-out of `expect`, allowed only for non-agent callers.
-        #[serde(default)]
-        unchecked: bool,
     },
     Patch {
         path: String,
@@ -173,6 +228,21 @@ pub struct Caller {
     pub identity: String,
     pub kind: Kind,
     pub admin: bool,
+    /// Path globs the caller's token may read and change (normalized, see
+    /// `glob.rs`). Every path when omitted.
+    #[serde(default = "all_paths")]
+    pub paths: Vec<String>,
+}
+
+impl Caller {
+    /// True when the caller's token covers `path` (a normalized path).
+    pub fn can_access(&self, path: &str) -> bool {
+        any_glob_matches(&self.paths, path)
+    }
+}
+
+fn all_paths() -> Vec<String> {
+    vec![ALL_PATHS.to_string()]
 }
 
 #[cfg(test)]
@@ -237,12 +307,50 @@ mod tests {
         assert!(matches!(
             op,
             Op::RegexReplace {
-                unchecked: false,
                 expect: None,
                 expect_matches: None,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn regex_expect_json_forms() {
+        let parse = |value| serde_json::from_value::<RegexExpect>(value);
+        assert_eq!(parse(json!("any")).unwrap(), RegexExpect::Any);
+        assert_eq!(
+            parse(json!(3)).unwrap(),
+            RegexExpect::Expect(Expect::Version(3))
+        );
+        assert_eq!(
+            parse(json!("absent")).unwrap(),
+            RegexExpect::Expect(Expect::Absent)
+        );
+        assert!(parse(json!("anything")).is_err());
+        assert_eq!(
+            serde_json::to_value(RegexExpect::Any).unwrap(),
+            json!("any")
+        );
+        assert_eq!(
+            serde_json::to_value(RegexExpect::Expect(Expect::Version(2))).unwrap(),
+            json!(2)
+        );
+    }
+
+    #[test]
+    fn caller_paths_default_to_everything() {
+        let caller: Caller =
+            serde_json::from_value(json!({"identity": "a", "kind": "agent", "admin": false}))
+                .unwrap();
+        assert_eq!(caller.paths, ["**"]);
+        assert!(caller.can_access(".follia/rules.json"));
+
+        let scoped = Caller {
+            paths: vec!["talks/**".into()],
+            ..caller
+        };
+        assert!(scoped.can_access("talks/a.md"));
+        assert!(!scoped.can_access("deck/index.html"));
     }
 
     #[test]

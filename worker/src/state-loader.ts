@@ -15,7 +15,11 @@
 // - live rows under `path + "/"` of each touched path (see `loadDescendants`);
 // - the current content of live files that ops transform: edit,
 //   regex_replace, patch and move sources, and every live file under a
-//   move_dir `from_prefix`.
+//   move_dir `from_prefix`;
+// - when `.follia/rules.json` is live or the commit touches `.follia/`,
+//   every row and live content under `.follia/`: JSON Schema validation
+//   reads the rules and the schemas they name, on the state after the
+//   commit (contract point 9). Configuration is small and admin-only.
 //
 // The request is not validated here: a path that does not normalize is
 // skipped, and the core then rejects the commit as `invalid`.
@@ -39,6 +43,8 @@ interface Needs {
   moveDirSources: Set<string>;
   /** move_dir destinations: their own rows and ancestors are needed. */
   moveDirTargets: Set<string>;
+  /** Both prefixes of every move_dir, the root included. */
+  moveDirPrefixes: Set<string>;
 }
 
 /** Loads every row and content the core needs to evaluate `input`. */
@@ -91,6 +97,15 @@ export function loadCommitState(store: NamespaceStore, input: UncheckedCommitInp
     }
   }
 
+  if (needsConfiguration(store, needs)) {
+    loadPrefix(CONFIG_PREFIX);
+    for (const path of files.keys()) {
+      if (path.startsWith(CONFIG_PREFIX)) {
+        loadContent(path);
+      }
+    }
+  }
+
   for (const path of needs.contentPaths) {
     loadContent(path);
   }
@@ -138,6 +153,24 @@ function loadDescendants(
   return store.liveFilesUnder(folder, mayBeTombstoned + 1);
 }
 
+/** The reserved prefix holding the validation rules and schemas. */
+const CONFIG_PREFIX = ".follia/";
+const RULES_PATH = ".follia/rules.json";
+
+/** Whether validation will read the configuration for this commit. */
+function needsConfiguration(store: NamespaceStore, needs: Needs): boolean {
+  const touchesConfig = [...needs.touched].some((path) => path.startsWith(CONFIG_PREFIX));
+  // A directory move touches config when one prefix contains the other.
+  const movesConfig = [...needs.moveDirPrefixes].some(
+    (prefix) => prefix.startsWith(CONFIG_PREFIX) || CONFIG_PREFIX.startsWith(prefix),
+  );
+  if (touchesConfig || movesConfig) {
+    return true;
+  }
+  const rules = store.getFile(RULES_PATH);
+  return rules !== undefined && !rules.deleted;
+}
+
 function isUnderAny(path: string, prefixes: Set<string>): boolean {
   for (const prefix of prefixes) {
     if (path.startsWith(prefix)) {
@@ -176,6 +209,7 @@ function collectNeeds(input: UncheckedCommitInput): Needs {
     prefixes: new Set(),
     moveDirSources: new Set(),
     moveDirTargets: new Set(),
+    moveDirPrefixes: new Set(),
   };
 
   for (const op of input.ops) {
@@ -204,6 +238,8 @@ function collectNeeds(input: UncheckedCommitInput): Needs {
         addPrefix(needs.moveDirSources, op.from_prefix);
         // The root prefix has no folder row or ancestors of its own.
         addPrefix(needs.moveDirTargets, op.to_prefix, { skipRoot: true });
+        addPrefix(needs.moveDirPrefixes, op.from_prefix);
+        addPrefix(needs.moveDirPrefixes, op.to_prefix);
         break;
     }
   }

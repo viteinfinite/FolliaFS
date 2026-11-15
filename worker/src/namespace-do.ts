@@ -1,7 +1,18 @@
 // The namespace Durable Object: the single writer and source of truth for one
-// namespace (spec "Architecture"). Its SQLite schema is created or upgraded
-// before any request is handled. Clients talk to it over hibernatable
-// WebSockets; the operations live in src/ops/.
+// namespace (spec "Architecture"). Clients talk to it over hibernatable
+// WebSockets; the operations live in src/ops/ and src/tokens/.
+//
+// Creation: a namespace exists once an operator creates it (`create`, from
+// the Worker's `_admin/create` route). Until then the object writes nothing
+// to storage, not even its schema, and every entry point answers "not
+// found" (404 for the site, `_info` and the socket). Once created, its
+// SQLite schema is upgraded before any request is handled.
+//
+// Tokens: a socket is opened with a static token (the Worker resolved the
+// caller) or an issued one (the Worker passes the token's hash and this
+// object resolves it from its `tokens` table). Expiry is checked on every
+// frame; revoking a token closes its sockets. A refused socket gets a
+// `{"op":"forbidden","message"}` frame, then close code 4003.
 //
 // Epochs (contract point 11): once per instance, before handling anything,
 // the object asks the control plane for its namespace's epoch and adopts it
@@ -13,17 +24,26 @@
 import { DurableObject } from "cloudflare:workers";
 
 import { armAlarm, runDueTasks } from "./alarm";
-import { CALLER_HEADER, NAMESPACE_HEADER } from "./auth";
-import { closeConnection, findConnection, openConnection, parseAccess, parseKind, type SocketAttachment } from "./connections";
+import { CALLER_HEADER, errorResponse, NAMESPACE_HEADER, TOKEN_HASH_HEADER, unauthorized } from "./auth";
+import {
+  attachmentOf,
+  closeConnection,
+  findConnection,
+  openConnection,
+  parseAccess,
+  parseKind,
+  type SocketAttachment,
+} from "./connections";
 import { ContentCache } from "./content-cache";
 import { controlPlane } from "./control-do";
 import { coreVersion } from "./core";
 import { onEpochChanged } from "./epoch";
-import { handleFrame } from "./messages";
-import { type AuthenticatedCaller, isObject } from "./protocol";
-import { migrate } from "./schema";
+import { handleFrame, type MessageContext } from "./messages";
+import { ALL_PATHS, type AuthenticatedCaller, isObject } from "./protocol";
+import { hasSchema, migrate } from "./schema";
 import { assetSeqs, type AssetSeqs, currentSiteFile, type CurrentSiteFile, snapshotFile, type SnapshotFile } from "./site/queries";
 import { NamespaceStore } from "./storage";
+import { resolveIssuedToken } from "./tokens/resolve";
 
 /** What `GET /v1/ns/:ns/_info` reports about a namespace. */
 export interface NamespaceInfo {
@@ -43,16 +63,37 @@ const PONG = '{"op":"pong"}';
 /** The close code sent to every socket when the namespace adopts a new epoch. */
 export const EPOCH_CHANGED_CLOSE_CODE = 4001;
 
+/**
+ * The close code sent when a socket's token expired or was revoked (4000 +
+ * HTTP 403), after a `{"op":"forbidden"}` frame. Reconnecting with the same
+ * token fails with 401.
+ */
+export const TOKEN_REFUSED_CLOSE_CODE = 4003;
+
+/** What `create` reports: whether this call created the namespace, and its epoch. */
+export interface CreateResult {
+  created: boolean;
+  epoch: number;
+}
+
 export class NamespaceDO extends DurableObject<Env> {
   private readonly store: NamespaceStore;
   /** True once this instance has compared its epoch with the control plane's. */
   private epochChecked = false;
+  /** True once the namespace has been created: its database has a schema. */
+  private created = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new NamespaceStore(ctx.storage.sql, new ContentCache());
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     ctx.blockConcurrencyWhile(async () => {
+      // Reading sqlite_master writes nothing: an object that was never
+      // created stays empty.
+      this.created = hasSchema(ctx.storage.sql);
+      if (!this.created) {
+        return;
+      }
       migrate(ctx.storage);
       const namespace = this.recordedNamespace();
       if (namespace !== undefined) {
@@ -62,10 +103,29 @@ export class NamespaceDO extends DurableObject<Env> {
   }
 
   /**
-   * Describes the namespace. Like every entry point, it receives the name the
-   * Worker derived this object's id from.
+   * Creates the namespace: its schema, its name, its epoch from the control
+   * plane. Does nothing but report the epoch when it already exists.
    */
-  async info(namespace: string): Promise<NamespaceInfo> {
+  async create(namespace: string): Promise<CreateResult> {
+    // Synchronous, so no other request runs between the check and the migration.
+    const createdNow = !this.created;
+    if (createdNow) {
+      migrate(this.ctx.storage);
+      this.created = true;
+    }
+    await this.ensureEpoch(namespace);
+    return { created: createdNow, epoch: this.store.epoch() };
+  }
+
+  /**
+   * Describes the namespace, or null when it was never created. Like every
+   * entry point, it receives the name the Worker derived this object's id
+   * from.
+   */
+  async info(namespace: string): Promise<NamespaceInfo | null> {
+    if (!this.created) {
+      return null;
+    }
     await this.ensureEpoch(namespace);
     const { file_count } = this.ctx.storage.sql
       .exec<{ file_count: number }>("SELECT COUNT(*) AS file_count FROM files WHERE deleted = 0")
@@ -83,9 +143,13 @@ export class NamespaceDO extends DurableObject<Env> {
 
   /**
    * Re-reads the epoch from the control plane and adopts it if it changed.
-   * Called by the Worker right after it bumps the epoch. Returns the epoch.
+   * Called by the Worker right after it bumps the epoch. Returns the epoch,
+   * or null when the namespace was never created.
    */
-  async checkEpoch(namespace: string): Promise<number> {
+  async checkEpoch(namespace: string): Promise<number | null> {
+    if (!this.created) {
+      return null;
+    }
     this.recordNamespace(namespace);
     await this.ctx.blockConcurrencyWhile(() => this.syncEpoch(namespace));
     return this.store.epoch();
@@ -93,40 +157,58 @@ export class NamespaceDO extends DurableObject<Env> {
 
   // -- web serving (src/site/): public, read-only lookups ------------------
 
-  /** The first live file among `candidates` (normalized paths), with the epoch and head seq. */
-  async siteFile(namespace: string, candidates: string[]): Promise<CurrentSiteFile> {
+  /**
+   * The first live file among `candidates` (normalized paths), with the
+   * epoch and head seq; null when the namespace was never created.
+   */
+  async siteFile(namespace: string, candidates: string[]): Promise<CurrentSiteFile | null> {
+    if (!this.created) {
+      return null;
+    }
     await this.ensureEpoch(namespace);
     return currentSiteFile(this.store, candidates);
   }
 
   /** The seq that last changed each live path at or before `atSeq`, for the HTML rewriter. */
   async siteAssetSeqs(namespace: string, epoch: number, atSeq: number, paths: string[]): Promise<AssetSeqs> {
+    if (!this.created) {
+      return { status: "gone" };
+    }
     await this.ensureEpoch(namespace);
     return assetSeqs(this.store, epoch, atSeq, paths);
   }
 
   /** The content of `path` as of `seq`, for `/_s/<epoch>-<seq>/<path>`. */
   async siteSnapshot(namespace: string, epoch: number, seq: number, path: string): Promise<SnapshotFile> {
+    if (!this.created) {
+      return { status: "gone" };
+    }
     await this.ensureEpoch(namespace);
     return snapshotFile(this.store, epoch, seq, path);
   }
 
   /**
-   * Accepts a WebSocket upgrade forwarded by the Worker, which has already
-   * authenticated the caller and put it in the internal caller header, and
-   * the namespace name in the namespace header. The first frame on the
-   * socket is `{"op":"hello","epoch","head_seq"}`.
+   * Accepts a WebSocket upgrade forwarded by the Worker, which has put the
+   * namespace name in the namespace header and either a static caller in
+   * the caller header or an issued token's hash in the token-hash header.
+   * The first frame on the socket is `{"op":"hello","epoch","head_seq"}`.
    */
   async fetch(request: Request): Promise<Response> {
-    const caller = parseCallerHeader(request.headers.get(CALLER_HEADER));
     const namespace = request.headers.get(NAMESPACE_HEADER);
-    if (request.headers.get("Upgrade") !== "websocket" || caller === undefined || namespace === null) {
+    if (request.headers.get("Upgrade") !== "websocket" || namespace === null) {
       return new Response(null, { status: 400 });
     }
+    if (!this.created) {
+      return errorResponse(404, "not_found", `namespace ${namespace} does not exist; an admin creates it first`);
+    }
     await this.ensureEpoch(namespace);
+    const caller = this.callerOf(request.headers);
+    if (caller === undefined) {
+      return unauthorized();
+    }
 
     const { 0: client, 1: server } = new WebSocketPair();
-    const attachment: SocketAttachment = { conn_id: openConnection(this.ctx.storage.sql, caller) };
+    const attachment: SocketAttachment = openConnection(this.ctx.storage.sql, caller);
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(attachment);
     server.send(JSON.stringify({ op: "hello", epoch: this.store.epoch(), head_seq: this.store.headSeq() }));
@@ -140,18 +222,40 @@ export class NamespaceDO extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    // Closed by an epoch change while this message was queued.
+    // Closed by an epoch change or a revocation while this message was queued.
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    const connId = connIdOf(ws);
-    const caller = connId === undefined ? undefined : findConnection(this.ctx.storage.sql, connId);
-    if (caller === undefined) {
+    const attachment = attachmentOf(ws);
+    if (attachment === undefined) {
       ws.close(1008, "unknown connection; reconnect");
       return;
     }
-    const response = handleFrame(message, { storage: this.ctx.storage, store: this.store, caller });
+    if (attachment.expires_at !== null && attachment.expires_at <= Date.now()) {
+      this.refuse(ws, "this token has expired");
+      return;
+    }
+    const connection = findConnection(this.ctx.storage.sql, attachment.conn_id);
+    if (connection.status === "revoked") {
+      this.refuse(ws, "this token was revoked");
+      return;
+    }
+    if (connection.status === "unknown") {
+      ws.close(1008, "unknown connection; reconnect");
+      return;
+    }
+    const context: MessageContext = {
+      env: this.env,
+      storage: this.ctx.storage,
+      store: this.store,
+      caller: connection.caller,
+      revokedTokenIds: [],
+    };
+    const response = handleFrame(message, context);
     ws.send(JSON.stringify(response));
+    for (const tokenId of context.revokedTokenIds) {
+      this.closeSocketsOf(tokenId);
+    }
     await armAlarm(this.ctx.storage);
   }
 
@@ -174,9 +278,39 @@ export class NamespaceDO extends DurableObject<Env> {
   }
 
   private forget(ws: WebSocket): void {
-    const connId = connIdOf(ws);
-    if (connId !== undefined) {
-      closeConnection(this.ctx.storage.sql, connId);
+    const attachment = attachmentOf(ws);
+    if (attachment !== undefined) {
+      closeConnection(this.ctx.storage.sql, attachment.conn_id);
+    }
+  }
+
+  /**
+   * The caller of an upgrade: the static caller the Worker resolved, or the
+   * issued token whose hash it passed, if that token is known, unexpired
+   * and not revoked. Undefined otherwise.
+   */
+  private callerOf(headers: Headers): AuthenticatedCaller | undefined {
+    const tokenHash = headers.get(TOKEN_HASH_HEADER);
+    if (tokenHash !== null) {
+      const resolution = resolveIssuedToken(this.ctx.storage.sql, tokenHash, Date.now());
+      return resolution.ok ? resolution.caller : undefined;
+    }
+    return parseCallerHeader(headers.get(CALLER_HEADER));
+  }
+
+  /** Tells the client why, then closes the socket and forgets its connection. */
+  private refuse(ws: WebSocket, message: string): void {
+    this.forget(ws);
+    ws.send(JSON.stringify({ op: "forbidden", message }));
+    ws.close(TOKEN_REFUSED_CLOSE_CODE, "forbidden");
+  }
+
+  /** Closes every socket opened with a token that was just revoked. */
+  private closeSocketsOf(tokenId: string): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (attachmentOf(ws)?.token_id === tokenId && ws.readyState === WebSocket.OPEN) {
+        this.refuse(ws, "this token was revoked");
+      }
     }
   }
 
@@ -240,12 +374,10 @@ export class NamespaceDO extends DurableObject<Env> {
   }
 }
 
-function connIdOf(ws: WebSocket): string | undefined {
-  const attachment: unknown = ws.deserializeAttachment();
-  return isObject(attachment) && typeof attachment.conn_id === "string" ? attachment.conn_id : undefined;
-}
-
-/** Parses the caller the Worker resolved; undefined when absent or malformed. */
+/**
+ * Parses the static caller the Worker resolved; undefined when absent or
+ * malformed. Static tokens cover every path and never expire.
+ */
 function parseCallerHeader(header: string | null): AuthenticatedCaller | undefined {
   if (header === null) {
     return undefined;
@@ -255,7 +387,15 @@ function parseCallerHeader(header: string | null): AuthenticatedCaller | undefin
     if (!isObject(value) || typeof value.identity !== "string" || typeof value.admin !== "boolean") {
       return undefined;
     }
-    return { identity: value.identity, kind: parseKind(value.kind), admin: value.admin, access: parseAccess(value.access) };
+    return {
+      identity: value.identity,
+      kind: parseKind(value.kind),
+      admin: value.admin,
+      access: parseAccess(value.access),
+      paths: ALL_PATHS,
+      tokenId: null,
+      expiresAt: null,
+    };
   } catch {
     return undefined;
   }

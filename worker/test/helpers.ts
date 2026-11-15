@@ -6,6 +6,7 @@ import { env, SELF } from "cloudflare:test";
 import { expect } from "vitest";
 
 import type { CommitResult } from "../src/ops/commit";
+import type { CreatedToken } from "../src/tokens/ops";
 import type { ListResult } from "../src/ops/list";
 import type { ReadResult } from "../src/ops/read";
 import type { EnrichedFileConflict, EnrichedFolderConflict, ErrorBody } from "../src/protocol";
@@ -37,8 +38,26 @@ export function stubFor(namespace: string) {
   return env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
 }
 
-/** Opens a socket to a namespace; the HTTP response is returned when it is not a 101. */
+/**
+ * Creates a namespace if it does not exist yet (namespaces must be created
+ * before use). Calls the Durable Object directly; the HTTP route is tested
+ * in namespaces.test.ts.
+ */
+export async function ensureNamespace(namespace: string): Promise<void> {
+  await stubFor(namespace).create(namespace);
+}
+
+/**
+ * Opens a socket to a namespace, creating the namespace first; the HTTP
+ * response is returned when it is not a 101.
+ */
 export async function upgrade(namespace: string, headers: Record<string, string>): Promise<Response> {
+  await ensureNamespace(namespace);
+  return rawUpgrade(namespace, headers);
+}
+
+/** Opens a socket to a namespace as it is, without creating it. */
+export async function rawUpgrade(namespace: string, headers: Record<string, string>): Promise<Response> {
   return SELF.fetch(`${BASE_URL}/v1/ns/${namespace}/ws`, { headers: { Upgrade: "websocket", ...headers } });
 }
 
@@ -150,7 +169,10 @@ export class Client {
   }
 }
 
-/** Connects with a bearer token and returns a client, once its `hello` frame arrived. */
+/**
+ * Connects with a bearer token (creating the namespace if needed) and
+ * returns a client, once its `hello` frame arrived.
+ */
 export async function connect(namespace = "test", token = AGENT_TOKEN): Promise<Client> {
   const response = await upgrade(namespace, { Authorization: `Bearer ${token}` });
   expect(response.status).toBe(101);
@@ -162,6 +184,33 @@ export async function connect(namespace = "test", token = AGENT_TOKEN): Promise<
   socket.accept();
   await client.hello;
   return client;
+}
+
+/**
+ * Issues a token in a namespace with the static admin token (one hour
+ * unless `expires_in` is given) and returns it with its secret.
+ */
+export async function issueToken(namespace: string, args: Record<string, unknown>): Promise<CreatedToken> {
+  const admin = await connect(namespace, ADMIN_TOKEN);
+  const created = (await admin.ok("token_create", { expires_in: 3600, ...args })) as CreatedToken;
+  admin.close();
+  return created;
+}
+
+/** Creates files (or overwrites them at their current version) in one commit, as `token`. */
+export async function put(namespace: string, files: Record<string, string>, token = ADMIN_TOKEN): Promise<CommitResult> {
+  const client = await connect(namespace, token);
+  const paths = Object.keys(files);
+  const current = (await client.read(...paths)).files;
+  const ops = current.map((file) => ({
+    op: "write",
+    path: file.path,
+    content: files[file.path],
+    expect: "content" in file ? file.version : "absent",
+  }));
+  const result = await client.commit({ ops });
+  client.close();
+  return result;
 }
 
 /** A fresh idempotency key. */

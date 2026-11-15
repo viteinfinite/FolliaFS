@@ -117,11 +117,56 @@ function addAuditSupport(sql: SqlStorage): void {
   sql.exec("ALTER TABLE commits ADD COLUMN reverts_seq INTEGER");
 }
 
+/**
+ * Version 4: issued tokens (CP8, src/tokens/).
+ *
+ * Tokens are scoped to one namespace, so they live in its own database:
+ * revoking one closes its sockets right here, and no other object is on the
+ * path of an upgrade. Only the SHA-256 of the secret is kept (`token_hash`,
+ * looked up by its unique index). `paths` is a JSON array of normalized
+ * globs. `revoked_at` is NULL while the token is valid.
+ *
+ * `connections` gains what each socket's token allows (`paths`) and the
+ * token it came from (`token_id`, `expires_at`; NULL for static tokens), so
+ * every request can be checked against expiry and revocation. Rows opened
+ * before this version came from static tokens, which cover every path.
+ */
+function addTokens(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE tokens (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      access TEXT NOT NULL,
+      paths TEXT NOT NULL,
+      admin INTEGER NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    ) STRICT
+  `);
+  sql.exec(`ALTER TABLE connections ADD COLUMN paths TEXT NOT NULL DEFAULT '["**"]'`);
+  sql.exec("ALTER TABLE connections ADD COLUMN token_id TEXT");
+  sql.exec("ALTER TABLE connections ADD COLUMN expires_at INTEGER");
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
-const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport];
+const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport, addTokens];
 
 /** The schema version a fully migrated namespace is at. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/**
+ * True when the namespace was created: its database has a schema. An object
+ * that was never created has no tables at all, and nothing may write to it
+ * until it is (src/namespace-do.ts). Namespaces from before creation existed
+ * (CP6 created them on first use) have tables, so they count as created.
+ */
+export function hasSchema(sql: SqlStorage): boolean {
+  return readSchemaVersion(sql) > 0;
+}
 
 /** Brings the namespace's schema up to `SCHEMA_VERSION`. Safe to call on every start. */
 export function migrate(storage: DurableObjectStorage): void {

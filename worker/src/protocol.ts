@@ -6,13 +6,25 @@ import type { FolliaError, Kind } from "./types";
 
 export type Access = "read" | "write";
 
-/** Who is on the other end of a connection, as resolved by the Worker from a token. */
+/**
+ * Who is on the other end of a connection, resolved from a token: a static
+ * token by the Worker, an issued token by the namespace (src/tokens/).
+ */
 export interface AuthenticatedCaller {
   identity: string;
   kind: Kind;
   admin: boolean;
   access: Access;
+  /** Normalized path globs the token covers; `["**"]` for every path. */
+  paths: string[];
+  /** The issued token's id; null for a static token. */
+  tokenId: string | null;
+  /** When the token expires (ms since the Unix epoch); null for a static token. */
+  expiresAt: number | null;
 }
+
+/** Every path: the scope of static tokens and the default of issued ones. */
+export const ALL_PATHS = ["**"];
 
 type FileConflict = Extract<FolliaError, { status: "conflict"; scope: "file" }>;
 type FolderConflict = Extract<FolliaError, { status: "conflict"; scope: "folder" }>;
@@ -73,6 +85,13 @@ export interface CommitNotFound {
   seq: number;
 }
 
+/** `token_revoke` named a token that does not exist. */
+export interface TokenNotFound {
+  status: "not_found";
+  message: string;
+  token_id: string;
+}
+
 /** The `error` of a response: a core error, possibly enriched, or a protocol-level error. */
 export type ErrorBody =
   | FolliaError
@@ -81,6 +100,7 @@ export type ErrorBody =
   | EpochChanged
   | SnapshotExpired
   | CommitNotFound
+  | TokenNotFound
   | InternalError;
 
 /**

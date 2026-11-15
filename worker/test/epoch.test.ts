@@ -3,7 +3,17 @@ import { describe, expect, it } from "vitest";
 
 import { controlPlane } from "../src/control-do";
 import { EPOCH_CHANGED_CLOSE_CODE } from "../src/namespace-do";
-import { ADMIN_TOKEN, AGENT_TOKEN, BASE_URL, connect, HUMAN_TOKEN, newKey, stubFor, uniqueFolder } from "./helpers";
+import {
+  ADMIN_TOKEN,
+  AGENT_TOKEN,
+  BASE_URL,
+  connect,
+  ensureNamespace,
+  HUMAN_TOKEN,
+  newKey,
+  stubFor,
+  uniqueFolder,
+} from "./helpers";
 
 function bumpRequest(namespace: string, token?: string, method = "POST"): Promise<Response> {
   const headers: Record<string, string> = token === undefined ? {} : { Authorization: `Bearer ${token}` };
@@ -11,6 +21,7 @@ function bumpRequest(namespace: string, token?: string, method = "POST"): Promis
 }
 
 async function bump(namespace: string): Promise<number> {
+  await ensureNamespace(namespace);
   const response = await bumpRequest(namespace, ADMIN_TOKEN);
   expect(response.status).toBe(200);
   const body: { namespace: string; epoch: number } = await response.json();
@@ -57,9 +68,11 @@ describe("hello frame", () => {
 });
 
 describe("POST /v1/ns/:ns/_admin/bump-epoch", () => {
-  it("needs an admin token for the namespace", async () => {
+  it("needs a static admin token for the namespace", async () => {
+    await ensureNamespace("epoch-2");
     expect((await bumpRequest("epoch-2")).status).toBe(401);
-    expect((await bumpRequest("epoch-2", "not-a-token")).status).toBe(401);
+    // Not a static token: operator routes never look up issued tokens.
+    expect((await bumpRequest("epoch-2", "not-a-token")).status).toBe(403);
     const notAdmin = await bumpRequest("epoch-2", HUMAN_TOKEN);
     expect(notAdmin.status).toBe(403);
     expect(await notAdmin.json()).toMatchObject({ status: "forbidden" });

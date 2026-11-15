@@ -20,6 +20,7 @@
 import { revertPayloadHash } from "../core";
 import { snapshotExpired } from "../epoch";
 import { parseIdempotencyKey } from "../idempotency";
+import { PathScope } from "../path-scope";
 import { type AuthenticatedCaller, invalid, OpError, tooLarge } from "../protocol";
 import type { CommitFile, NamespaceStore } from "../storage";
 import type { Op, RevertPayload, UncheckedCommitInput } from "../types";
@@ -44,7 +45,7 @@ export function revert(
     key,
     payloadHash: payloadHash.ok,
     revertsSeq: request.seq,
-    build: () => buildRevertCommit(store, request),
+    build: () => buildRevertCommit(store, PathScope.of(caller), request),
   });
 }
 
@@ -82,7 +83,7 @@ function parsePaths(raw: unknown): string[] {
  * The commit that undoes commit `request.seq`. Runs inside the commit's
  * transaction, so history cannot move between building and evaluating it.
  */
-function buildRevertCommit(store: NamespaceStore, request: RevertPayload): UncheckedCommitInput {
+function buildRevertCommit(store: NamespaceStore, scope: PathScope, request: RevertPayload): UncheckedCommitInput {
   const { seq } = request;
   if (seq > store.headSeq() || store.getCommit(seq) === undefined) {
     throw new OpError({ status: "not_found", message: `there is no commit #${seq}`, seq });
@@ -93,11 +94,20 @@ function buildRevertCommit(store: NamespaceStore, request: RevertPayload): Unche
     throw snapshotExpired(store, `the state before commit #${seq} is below the history floor`);
   }
 
+  // Every path is checked before anything about it is reported (the core
+  // checks the ops again): a revert reaching outside the caller's globs is
+  // refused as a whole.
+  for (const path of request.paths ?? []) {
+    scope.require(path);
+  }
   const changed = request.paths === null ? allFilesOf(store, seq) : namedFilesOf(store, seq, request.paths);
+  for (const file of changed) {
+    scope.require(file.path);
+  }
   const ops: Op[] = [];
   for (const file of changed) {
     if (file.deleted) {
-      checkStillDeletedBy(store, file);
+      checkStillDeletedBy(store, scope, file);
     }
     const op = undoOp(store, file, seq);
     if (op !== undefined) {
@@ -152,13 +162,13 @@ function namedFilesOf(store: NamespaceStore, seq: number, paths: string[]): Comm
  * content, so `diff` is null and `content` is the current content (null
  * while the path is a tombstone).
  */
-function checkStillDeletedBy(store: NamespaceStore, file: CommitFile): void {
+function checkStillDeletedBy(store: NamespaceStore, scope: PathScope, file: CommitFile): void {
   const current = store.getFile(file.path);
   if (current !== undefined && current.version === file.version) {
     return;
   }
   throw new OpError(
-    enrichError(store, {
+    enrichError(store, scope, {
       status: "conflict",
       scope: "file",
       path: file.path,

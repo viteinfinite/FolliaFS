@@ -6,6 +6,7 @@
 // A request may carry the `epoch` it was made in; it is checked before the
 // operation runs (and before a commit's transaction starts), see src/epoch.ts.
 
+import { staticIdentities } from "./auth";
 import { checkRequestEpoch } from "./epoch";
 import { batch } from "./ops/batch";
 import { blame } from "./ops/blame";
@@ -14,6 +15,7 @@ import { list } from "./ops/list";
 import { log } from "./ops/log";
 import { read } from "./ops/read";
 import { revert } from "./ops/revert";
+import { tokenCreate, tokenList, tokenRevoke } from "./tokens/ops";
 import { type AuthenticatedCaller, type ErrorBody, invalid, isObject, OpError, tooLarge } from "./protocol";
 import type { NamespaceStore } from "./storage";
 
@@ -25,9 +27,15 @@ export type RequestId = string | number | null;
 export type Response = { id: RequestId; result: unknown } | { id: RequestId; error: ErrorBody };
 
 export interface MessageContext {
+  env: Env;
   storage: DurableObjectStorage;
   store: NamespaceStore;
   caller: AuthenticatedCaller;
+  /**
+   * Filled by `token_revoke`: the tokens whose sockets the namespace closes
+   * once the reply has been sent.
+   */
+  revokedTokenIds: string[];
 }
 
 /** Answers one frame. Never throws: unexpected failures become an `internal` error. */
@@ -55,19 +63,28 @@ export function handleFrame(frame: string | ArrayBuffer, context: MessageContext
 function runOp(op: string, args: Record<string, unknown>, context: MessageContext): unknown {
   switch (op) {
     case "read":
-      return read(context.store, args);
+      return read(context.store, context.caller, args);
     case "list":
-      return list(context.store, args);
+      return list(context.store, context.caller, args);
     case "batch":
-      return batch(context.store, args);
+      return batch(context.store, context.caller, args);
     case "commit":
       return commit(context.storage, context.store, context.caller, args);
     case "log":
-      return log(context.store, args);
+      return log(context.store, context.caller, args);
     case "blame":
-      return blame(context.store, args);
+      return blame(context.store, context.caller, args);
     case "revert":
       return revert(context.storage, context.store, context.caller, args);
+    case "token_create":
+      return tokenCreate(context.storage.sql, context.caller, args, Date.now(), staticIdentities(context.env));
+    case "token_list":
+      return tokenList(context.storage.sql, context.caller, Date.now());
+    case "token_revoke": {
+      const revoked = tokenRevoke(context.storage.sql, context.caller, args, Date.now());
+      context.revokedTokenIds.push(revoked.id);
+      return revoked;
+    }
     default:
       throw invalid(`unknown op ${JSON.stringify(op)}`);
   }

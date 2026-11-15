@@ -8,15 +8,17 @@
 //! # Ok(()) }
 //! ```
 
+mod admin;
 mod client;
 mod error;
 mod types;
 
+pub use admin::{create_namespace, NamespaceCreated};
 pub use client::{Client, Hello};
 pub use error::{ClientError, ErrorStatus, ServerError};
 pub use types::{
     BatchItem, BatchOutput, BatchRequest, BatchResult, BlameRequest, BlameResult, BlamedLine,
-    CommitRequest, CommitResult, CommittedFile, ListEntry, ListResult, LogCommit, LogFile,
-    LogRequest, LogResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest, ReadResult,
-    RevertRequest,
+    CommitRequest, CommitResult, CommittedFile, IssuedToken, ListEntry, ListResult, LogCommit,
+    LogFile, LogRequest, LogResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest,
+    ReadResult, RevertRequest, RevokedToken, Token, TokenCreateRequest, TokenList,
 };

@@ -14,9 +14,9 @@ export type Op =
       path: string;
       pattern: string;
       replacement: string;
-      expect?: Expect | null;
+      /** "any" opts out of the version check; refused for agents (contract point 2). */
+      expect?: Expect | "any" | null;
       expect_matches?: number | null;
-      unchecked?: boolean;
     }
   | { op: "patch"; path: string; ops: unknown; expect?: Expect | null }
   | { op: "delete"; path: string; expect?: Expect | null }
@@ -83,6 +83,8 @@ export interface Caller {
   identity: string;
   kind: Kind;
   admin: boolean;
+  /** Normalized path globs the caller may read and change. */
+  paths: string[];
 }
 
 /** Per-commit limits (commit.rs `Limits`). Omit to use the core's defaults. */
@@ -131,11 +133,20 @@ export type ConflictInfo =
 /** Every error Follia's core can return (error.rs `FolliaError`, tagged by `status`). */
 export type FolliaError =
   | ({ status: "conflict" } & ConflictInfo)
-  | { status: "invalid"; message: string; details: string[] }
+  | { status: "invalid"; message: string; details: string[]; errors?: SchemaError[] }
   | { status: "not_found"; path: string }
   | { status: "forbidden"; message: string }
   | { status: "too_large"; message: string }
   | { status: "match_count"; path: string; expected: number | null; found: number };
+
+/** A file that failed JSON Schema validation at commit (validation.rs `SchemaError`). */
+export interface SchemaError {
+  path: string;
+  schema: string;
+  /** JSON Pointer into the file; "" for the whole document. */
+  instance_path: string;
+  message: string;
+}
 
 /** The envelope returned by fallible WASM calls. */
 export type CoreResult<T> = { ok: T } | { err: FolliaError };

@@ -11,8 +11,11 @@
 # demo), AGENT_TOKEN, HUMAN_TOKEN, READER_TOKEN, ADMIN_TOKEN (default: the
 # example tokens). Every run writes under its own `cli-e2e-<time>-<pid>/`
 # folder and uses fresh session files for an agent and a human, so it can be
-# rerun. The last scenario bumps the namespace's epoch (a simulated restore).
-# Prints one PASS/FAIL line per scenario; exits non-zero if any failed.
+# rerun. The namespace is created first if needed (with the admin token).
+# The CP8 scenarios issue and revoke their own tokens and leave no
+# validation rules behind. The last scenario bumps the namespace's epoch (a
+# simulated restore). Prints one PASS/FAIL line per scenario; exits non-zero
+# if any failed.
 
 set -euo pipefail
 
@@ -39,6 +42,8 @@ trap 'rm -rf "$WORK"' EXIT
 RUN="cli-e2e-$(date +%s)-$$"
 AGENT_SESSION="$WORK/sessions/agent.json"
 HUMAN_SESSION="$WORK/sessions/human.json"
+ADMIN_SESSION="$WORK/sessions/admin.json"
+SCOPED_SESSION="$WORK/sessions/scoped.json"
 
 # --- helpers -----------------------------------------------------------------
 
@@ -48,6 +53,9 @@ reader() { FOLLIA_TOKEN="$READER_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
 stranger() { FOLLIA_TOKEN="not-a-token" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
 # A script: the agent's token, no session file.
 script() { FOLLIA_TOKEN="$AGENT_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
+admin() { FOLLIA_TOKEN="$ADMIN_TOKEN" FOLLIA_SESSION="$ADMIN_SESSION" "$FOLLIA" "$@"; }
+# An agent with a token issued by the CP8 scenario (SCOPED_TOKEN).
+scoped() { FOLLIA_TOKEN="$SCOPED_TOKEN" FOLLIA_SESSION="$SCOPED_SESSION" "$FOLLIA" "$@"; }
 
 # bump_epoch TOKEN: POST to the admin route; sets OUT (body) and CODE (HTTP status).
 bump_epoch() {
@@ -137,6 +145,13 @@ same_bytes() { # same_bytes FILE_A FILE_B → "same" or "different"
 }
 
 echo "follia CLI end-to-end: $FOLLIA_URL, namespace $FOLLIA_NS, folder $RUN/"
+
+# Namespaces must exist before use; creating one that exists is a no-op.
+if ! admin namespace create >"$WORK/create.json"; then
+  echo "Cannot create namespace $FOLLIA_NS:" >&2
+  cat "$WORK/create.json" >&2
+  exit 1
+fi
 
 # --- UC1.1: the agent creates, reads and edits a file -------------------------
 
@@ -481,6 +496,92 @@ check "same key, other seq exit" "$CODE" 4
 check "same key, other seq detail" "$(jget "$OUT" details 0)" idempotency_key_reused
 run agent read "$AUDIT"
 check "content after the keyed revert" "$(jget "$OUT" files 0 content)" "first line"
+done_scenario
+
+# --- CP8: validation rules, scoped tokens, revocation ---------------------------
+
+scenario "CP8 schema on data/prices.json: a bad commit exits 4 with the schema errors"
+CP8_PRICES="$RUN/cp8/data/prices.json"
+SCHEMA=".follia/schemas/$RUN-prices.schema.json"
+RULES=".follia/rules.json"
+printf '%s' '{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["sku","price"],"properties":{"sku":{"type":"string"},"price":{"type":"number","minimum":0}}}}}}' >"$WORK/schema.json"
+printf '{"rules":[{"paths":["%s"],"schema":"%s"}]}' "$CP8_PRICES" "$SCHEMA" >"$WORK/rules.json"
+run agent write --create "$SCHEMA" <"$WORK/schema.json"
+check "agent writes under .follia/ exit" "$CODE" 5
+run admin write --create "$SCHEMA" -m "prices schema" <"$WORK/schema.json"
+check "admin schema exit" "$CODE" 0
+# Rules may exist from an earlier run: read first, so the write is based on
+# the current version (or creates the file).
+run admin read "$RULES"
+run admin write "$RULES" -m "validate prices" <"$WORK/rules.json"
+check "admin rules exit" "$CODE" 0
+printf '%s' '{"items":[{"sku":"TEA","price":3}]}' >"$WORK/good-prices.json"
+run agent write --create "$CP8_PRICES" <"$WORK/good-prices.json"
+check "valid prices exit" "$CODE" 0
+printf '%s' '{"items":[{"sku":"TEA","price":"three"}]}' >"$WORK/bad-prices.json"
+run agent read "$CP8_PRICES"
+run agent write "$CP8_PRICES" <"$WORK/bad-prices.json"
+check "invalid prices exit" "$CODE" 4
+check "invalid status" "$(jget "$OUT" status)" invalid
+check "error file" "$(jget "$OUT" errors 0 path)" "$CP8_PRICES"
+check "error instance path" "$(jget "$OUT" errors 0 instance_path)" "/items/0/price"
+run agent read "$CP8_PRICES"
+check "content unchanged" "$(jget "$OUT" files 0 content)" '{"items":[{"sku":"TEA","price":3}]}'
+# Leave no rules behind: other scripts use this namespace.
+run admin read "$RULES" "$SCHEMA"
+run admin rm "$RULES" -m "drop the e2e rules"
+check "remove rules exit" "$CODE" 0
+run admin rm "$SCHEMA" -m "drop the e2e schema"
+check "remove schema exit" "$CODE" 0
+done_scenario
+
+scenario "CP8 tokens: admin-only; a scoped agent token exits 5 outside its globs and on .follia/; revoked is refused"
+run agent token create --name "$RUN-x" --kind agent --expires-in 1h
+check "non-admin token create exit" "$CODE" 5
+run agent namespace create
+check "non-admin namespace create exit" "$CODE" 5
+run admin namespace create
+check "namespace create again exit" "$CODE" 0
+check "namespace already existed" "$(jget "$OUT" created)" false
+# The secret goes to a file, never to the terminal.
+set +e
+admin token create --name "$RUN-scoped" --kind agent --path "$RUN/scoped/**" --expires-in 1h >"$WORK/issued.json" 2>"$WORK/stderr"
+CODE=$?
+set -e
+OUT="(issued token, not shown)"
+ERR="$(cat "$WORK/stderr")"
+check "admin token create exit" "$CODE" 0
+SCOPED_TOKEN="$(jget "$(cat "$WORK/issued.json")" token)"
+SCOPED_ID="$(jget "$(cat "$WORK/issued.json")" id)"
+check "token kind" "$(jget "$(cat "$WORK/issued.json")" kind)" agent
+check "token paths" "$(jget "$(cat "$WORK/issued.json")" paths 0)" "$RUN/scoped/**"
+run scoped write --create "$RUN/scoped/a.md" -m "inside the globs" <<<"scoped"
+check "write inside exit" "$CODE" 0
+run scoped write --create "$RUN/outside.md" <<<"nope"
+check "write outside exit" "$CODE" 5
+check "write outside status" "$(jget "$OUT" status)" forbidden
+run scoped read "$TALK"
+check "read outside exit" "$CODE" 5
+run scoped write --create ".follia/$RUN.md" <<<"nope"
+check "write .follia/ exit" "$CODE" 5
+run scoped list "$RUN"
+check "list exit" "$CODE" 0
+check "list shows only the globs" "$(jget "$OUT" entries 0 path)" "$RUN/scoped/a.md"
+check "list has one entry" "$(jget "$OUT" entries 1)" null
+run scoped log "$RUN/scoped/a.md"
+check "log author" "$(jget "$OUT" commits 0 author)" "$RUN-scoped"
+run admin token list
+LISTED="$OUT"
+OUT="(token list, not shown)"
+check "token list exit" "$CODE" 0
+check_contains "token listed" "$LISTED" "\"$SCOPED_ID\""
+check "token list has no secret" "$([[ "$LISTED" == *"$SCOPED_TOKEN"* ]] && echo shown || echo hidden)" hidden
+run admin token revoke "$SCOPED_ID"
+check "revoke exit" "$CODE" 0
+check "revoked id" "$(jget "$OUT" id)" "$SCOPED_ID"
+run scoped read "$RUN/scoped/a.md"
+check "revoked token exit" "$CODE" 5
+check "revoked token status" "$(jget "$OUT" status)" forbidden
 done_scenario
 
 # --- Epochs: a restore resets every session -------------------------------------

@@ -2,6 +2,7 @@ import { env, evictDurableObject, listDurableObjectIds, SELF } from "cloudflare:
 import { describe, expect, it } from "vitest";
 
 import type { NamespaceInfo } from "../src/namespace-do";
+import { ensureNamespace } from "./helpers";
 
 const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
 
@@ -18,6 +19,7 @@ async function getJson(path: string): Promise<{ status: number; contentType: str
 }
 
 async function getInfo(namespace: string): Promise<NamespaceInfo> {
+  await ensureNamespace(namespace);
   const response = await SELF.fetch(`https://follia.test/v1/ns/${namespace}/_info`);
   expect(response.status).toBe(200);
   return response.json();
@@ -34,12 +36,13 @@ describe("GET /health", () => {
 
 describe("GET /v1/ns/:ns/_info", () => {
   it("describes a new namespace", async () => {
-    const response = await getJson("/v1/ns/demo/_info");
+    await ensureNamespace("info-new");
+    const response = await getJson("/v1/ns/info-new/_info");
     expect(response.status).toBe(200);
     expect(response.contentType).toBe(JSON_CONTENT_TYPE);
     expect(response.body).toEqual({
-      namespace: "demo",
-      schema_version: 3,
+      namespace: "info-new",
+      schema_version: 4,
       epoch: 1,
       head_seq: 0,
       core_version: CORE_CRATE_VERSION,

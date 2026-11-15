@@ -13,24 +13,28 @@ const SITE_NAMESPACES = Array.from({ length: 12 }, (_, index) => `site-${index +
 // audit test that depends on the full commit list gets its own.
 const AUDIT_NAMESPACES = Array.from({ length: 12 }, (_, index) => `audit-${index + 1}`);
 
+// Namespaces of the CP8 tests (tokens, path scopes, validation, creation):
+// each test gets its own, created by the test itself.
+const CP8_NAMESPACES = Array.from({ length: 32 }, (_, index) => `cp8-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,
 // `epoch-*` for epoch changes, `site-*` for web serving, `audit-*` for the
-// audit ops.
+// audit ops, `cp8-*` for tokens, path scopes, validation and creation.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
     kind: "agent",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES, ...AUDIT_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES, ...AUDIT_NAMESPACES, ...CP8_NAMESPACES],
   },
   "test-human-token": {
     identity: "test-human",
     kind: "human",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...AUDIT_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...AUDIT_NAMESPACES, ...CP8_NAMESPACES],
   },
   "test-reader-token": {
     identity: "test-reader",
@@ -44,7 +48,7 @@ const TEST_TOKENS = {
     kind: "human",
     admin: true,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES, ...CP8_NAMESPACES],
   },
   "test-other-token": {
     identity: "other-agent",

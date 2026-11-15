@@ -6,6 +6,7 @@
 use serde::Serialize;
 
 use crate::model::Expect;
+use crate::validation::SchemaError;
 
 /// The state of a file at the moment a precondition was checked.
 ///
@@ -67,6 +68,16 @@ pub enum FolliaError {
         details: Vec<String>,
     },
 
+    /// A commit's files do not match their JSON Schemas (contract point 9).
+    /// Serialized as `invalid`, with the errors listed in `errors`.
+    #[error("invalid: {message}")]
+    #[serde(rename = "invalid")]
+    SchemaInvalid {
+        message: String,
+        details: Vec<String>,
+        errors: Vec<SchemaError>,
+    },
+
     #[error("not found: {path}")]
     NotFound { path: String },
 
@@ -89,7 +100,7 @@ impl FolliaError {
     pub fn code(&self) -> &'static str {
         match self {
             FolliaError::Conflict(_) => "conflict",
-            FolliaError::Invalid { .. } => "invalid",
+            FolliaError::Invalid { .. } | FolliaError::SchemaInvalid { .. } => "invalid",
             FolliaError::NotFound { .. } => "not_found",
             FolliaError::Forbidden { .. } => "forbidden",
             FolliaError::TooLarge { .. } => "too_large",
@@ -161,6 +172,30 @@ mod tests {
             })
         );
         assert_eq!(value["status"], err.code());
+    }
+
+    #[test]
+    fn schema_errors_serialize_as_invalid() {
+        let err = FolliaError::SchemaInvalid {
+            message: "m".into(),
+            details: vec![],
+            errors: vec![SchemaError {
+                path: "data/p.json".into(),
+                schema: ".follia/s.json".into(),
+                instance_path: "/a".into(),
+                message: "bad".into(),
+            }],
+        };
+        assert_eq!(err.code(), "invalid");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({
+                "status": "invalid",
+                "message": "m",
+                "details": [],
+                "errors": [{"path": "data/p.json", "schema": ".follia/s.json", "instance_path": "/a", "message": "bad"}]
+            })
+        );
     }
 
     #[test]

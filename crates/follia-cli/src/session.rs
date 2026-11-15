@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use follia_client::{CommitRequest, CommitResult, ListResult, ReadFile, ReadResult};
 use follia_core::{
-    normalize_path, normalize_prefix, Expect, FolderPrecondition, Op, ReadPrecondition,
+    normalize_path, normalize_prefix, Expect, FolderPrecondition, Op, ReadPrecondition, RegexExpect,
 };
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
@@ -188,8 +188,8 @@ impl SessionState {
     }
 
     /// For `follia commit`: fills each missing `expect` from `seen`. A move's
-    /// missing `expect_to` is `absent` (never overwrite by default); an
-    /// `unchecked` regex keeps no `expect`.
+    /// missing `expect_to` is `absent` (never overwrite by default); a regex
+    /// with `expect: "any"` keeps it.
     pub fn fill_missing_expects(&self, ops: &mut [Op]) -> Result<(), CliError> {
         for op in ops.iter_mut() {
             match op {
@@ -201,14 +201,9 @@ impl SessionState {
                         *expect = Some(self.resolve_expect(path, None)?);
                     }
                 }
-                Op::RegexReplace {
-                    path,
-                    expect,
-                    unchecked,
-                    ..
-                } => {
-                    if expect.is_none() && !*unchecked {
-                        *expect = Some(self.resolve_expect(path, None)?);
+                Op::RegexReplace { path, expect, .. } => {
+                    if expect.is_none() {
+                        *expect = Some(RegexExpect::Expect(self.resolve_expect(path, None)?));
                     }
                 }
                 Op::Move {

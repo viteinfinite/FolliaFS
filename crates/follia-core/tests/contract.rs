@@ -5,7 +5,7 @@ use follia_core::preconditions::content_seq;
 use follia_core::{
     content_hash, evaluate_commit, membership_seq, Caller, ChangeKind, CommitInput, CommitPlan,
     ConflictInfo, CurrentState, Expect, FileChange, FileState, FolderPrecondition, FolderSeqKind,
-    FolliaError, Kind, Limits, Op, ReadPrecondition, StateView,
+    FolliaError, Kind, Limits, Op, ReadPrecondition, RegexExpect, StateView,
 };
 use serde_json::json;
 
@@ -18,6 +18,7 @@ fn agent() -> Caller {
         identity: "agent-1".into(),
         kind: Kind::Agent,
         admin: false,
+        paths: vec!["**".into()],
     }
 }
 
@@ -26,6 +27,7 @@ fn human() -> Caller {
         identity: "simone".into(),
         kind: Kind::Human,
         admin: false,
+        paths: vec!["**".into()],
     }
 }
 
@@ -34,6 +36,7 @@ fn admin() -> Caller {
         identity: "owner".into(),
         kind: Kind::Human,
         admin: true,
+        paths: vec!["**".into()],
     }
 }
 
@@ -253,7 +256,6 @@ fn missing_expect_is_refused() {
             replacement: "y".into(),
             expect: None,
             expect_matches: None,
-            unchecked: false,
         },
     ];
     for op in missing {
@@ -264,7 +266,7 @@ fn missing_expect_is_refused() {
 }
 
 #[test]
-fn regex_unchecked_allowed_for_human() {
+fn regex_any_allowed_for_human() {
     let mut ns = Namespace::default();
     ns.seed("deck/index.html", "<h1>Old</h1>\n");
     let plan = ns
@@ -274,9 +276,8 @@ fn regex_unchecked_allowed_for_human() {
                 path: "deck/index.html".into(),
                 pattern: "<h1>(.*)</h1>".into(),
                 replacement: "<h2>$1</h2>".into(),
-                expect: None,
+                expect: Some(RegexExpect::Any),
                 expect_matches: Some(1),
-                unchecked: true,
             }]),
         )
         .unwrap();
@@ -285,7 +286,7 @@ fn regex_unchecked_allowed_for_human() {
 }
 
 #[test]
-fn regex_unchecked_forbidden_for_agent() {
+fn regex_any_refused_for_agent() {
     let mut ns = Namespace::default();
     ns.seed("deck/index.html", "<h1>Old</h1>\n");
     let err = ns
@@ -295,13 +296,13 @@ fn regex_unchecked_forbidden_for_agent() {
                 path: "deck/index.html".into(),
                 pattern: "Old".into(),
                 replacement: "New".into(),
-                expect: Some(version(1)),
+                expect: Some(RegexExpect::Any),
                 expect_matches: None,
-                unchecked: true,
             }]),
         )
         .unwrap_err();
-    assert_eq!(err.code(), "forbidden");
+    assert_eq!(err.code(), "invalid");
+    assert!(err.to_string().contains("expect: \"any\""), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -902,9 +903,8 @@ fn regex_match_count() {
                 path: "deck/index.html".into(),
                 pattern: "<li>".into(),
                 replacement: "<li class=x>".into(),
-                expect: Some(version(1)),
+                expect: Some(RegexExpect::Expect(version(1))),
                 expect_matches: Some(3),
-                unchecked: false,
             }]),
         )
         .unwrap_err();
@@ -1000,4 +1000,145 @@ fn conflict_json_shape() {
             }
         })
     );
+}
+
+// ---------------------------------------------------------------------------
+// Token scopes ("Security, permissions and tenancy" → path globs)
+// ---------------------------------------------------------------------------
+
+fn scoped_agent(globs: &[&str]) -> Caller {
+    Caller {
+        paths: globs.iter().map(|glob| glob.to_string()).collect(),
+        ..agent()
+    }
+}
+
+#[test]
+fn writes_outside_the_globs_are_forbidden() {
+    let mut ns = Namespace::default();
+    ns.seed("talks/a.md", "a");
+    ns.seed("deck/index.html", "d");
+    let caller = scoped_agent(&["talks/**"]);
+
+    let outside = [
+        write("deck/x.html", "x", Expect::Absent),
+        delete("deck/index.html", version(1)),
+        Op::Move {
+            from: "talks/a.md".into(),
+            to: "deck/a.md".into(),
+            expect_from: Some(version(1)),
+            expect_to: Some(Expect::Absent),
+        },
+    ];
+    for op in outside {
+        let err = ns.commit(&caller, ops(vec![op.clone()])).unwrap_err();
+        assert_eq!(err.code(), "forbidden", "{op:?}");
+    }
+    assert!(ns
+        .commit(&caller, ops(vec![write("talks/b.md", "b", Expect::Absent)]))
+        .is_ok());
+}
+
+#[test]
+fn move_dir_over_files_outside_the_globs_is_forbidden_without_naming_them() {
+    let mut ns = Namespace::default();
+    ns.seed("notes/top.md", "t");
+    ns.seed("notes/sub/secret.md", "s");
+    let caller = scoped_agent(&["notes/*.md", "talks/**"]);
+    let err = ns
+        .commit(
+            &caller,
+            ops(vec![Op::MoveDir {
+                from_prefix: "notes/".into(),
+                to_prefix: "talks/".into(),
+                expect_content_seq: 9,
+            }]),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert!(!err.to_string().contains("secret"), "{err}");
+}
+
+#[test]
+fn read_preconditions_outside_the_globs_are_forbidden() {
+    let mut ns = Namespace::default();
+    ns.seed("deck/index.html", "d");
+    let mut input = ops(vec![write("talks/a.md", "a", Expect::Absent)]);
+    input.reads = vec![ReadPrecondition {
+        path: "deck/index.html".into(),
+        version: version(1),
+    }];
+    let err = ns.commit(&scoped_agent(&["talks/**"]), input).unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+}
+
+#[test]
+fn folder_preconditions_only_see_the_callers_paths() {
+    let mut ns = Namespace::default();
+    ns.seed("talks/a.md", "a");
+    let caller = scoped_agent(&["talks/**"]);
+    let seen = ns.membership_seq("talks/");
+    // A change outside the globs, under the same (root) prefix.
+    ns.seed("deck/index.html", "d");
+
+    let mut input = ops(vec![write("talks/b.md", "b", Expect::Absent)]);
+    input.folders = vec![FolderPrecondition {
+        prefix: "".into(),
+        membership_seq: Some(seen),
+        content_seq: None,
+    }];
+    assert!(ns.commit(&caller, input.clone()).is_ok());
+    // The same precondition fails for a token that sees everything.
+    let mut again = input;
+    again.ops = vec![write("talks/c.md", "c", Expect::Absent)];
+    let err = ns.commit(&agent(), again).unwrap_err();
+    assert_eq!(err.code(), "conflict");
+}
+
+// ---------------------------------------------------------------------------
+// Contract point 9: validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_rules_reject_invalid_json_files_at_commit() {
+    let mut ns = Namespace::default();
+    let schema = r#"{"type": "object", "properties": {"p1": {"type": "number"}}}"#;
+    let rules =
+        r#"{"rules": [{"paths": ["data/*.json"], "schema": ".follia/prices.schema.json"}]}"#;
+    ns.commit(
+        &admin(),
+        ops(vec![
+            write(".follia/prices.schema.json", schema, Expect::Absent),
+            write(".follia/rules.json", rules, Expect::Absent),
+        ]),
+    )
+    .unwrap();
+
+    let err = ns
+        .commit(
+            &agent(),
+            ops(vec![write(
+                "data/prices.json",
+                r#"{"p1": "ten"}"#,
+                Expect::Absent,
+            )]),
+        )
+        .unwrap_err();
+    match err {
+        FolliaError::SchemaInvalid { errors, .. } => {
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].instance_path, "/p1");
+        }
+        other => panic!("expected schema errors, got {other:?}"),
+    }
+    assert!(ns
+        .commit(
+            &agent(),
+            ops(vec![write(
+                "data/prices.json",
+                r#"{"p1": 10}"#,
+                Expect::Absent
+            )]),
+        )
+        .is_ok());
 }

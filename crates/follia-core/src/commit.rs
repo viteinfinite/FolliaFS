@@ -1,5 +1,5 @@
-//! Commit evaluation: the all-or-nothing core of Follia (contract points 2–4
-//! and 12, plus the per-commit limits).
+//! Commit evaluation: the all-or-nothing core of Follia (contract points 2–4,
+//! 9 and 12, plus the per-commit limits and the caller's permissions).
 //!
 //! The caller loads the relevant rows from storage into a [`StateView`],
 //! calls [`evaluate_commit`], and writes the returned [`CommitPlan`] in the
@@ -14,10 +14,13 @@ use crate::edit::str_replace;
 use crate::error::{ConflictInfo, FolderSeqKind, FolliaError};
 use crate::hash::content_hash;
 use crate::json_patch::apply_json_patch;
-use crate::model::{Caller, Expect, FileState, FolderPrecondition, Kind, Op, ReadPrecondition};
+use crate::model::{
+    Caller, Expect, FileState, FolderPrecondition, Kind, Op, ReadPrecondition, RegexExpect,
+};
 use crate::path::{is_reserved, is_under, normalize_path, normalize_prefix};
 use crate::preconditions::{check_expect, check_folder, content_seq, one_seq_required};
 use crate::regex_edit::regex_replace;
+use crate::validation::check_changes;
 
 /// A commit request: operations plus the read set it relied on.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -42,6 +45,10 @@ pub struct CommitInput {
 ///
 /// `contents` holds the current content of live files that ops transform
 /// (edit, regex, patch, move and move_dir sources).
+///
+/// When `.follia/rules.json` is live or the commit touches `.follia/`, both
+/// maps also hold every row and live content under `.follia/`, so that
+/// validation (contract point 9) sees the rules and every schema.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StateView {
     pub files: BTreeMap<String, FileState>,
@@ -64,8 +71,17 @@ impl StateView {
         self.files.get(path).is_some_and(FileState::is_live)
     }
 
-    fn rows_under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a FileState> + 'a {
-        self.entries_under(prefix).map(|(_, row)| row)
+    /// The rows under a prefix whose paths the caller can see: folder
+    /// sequences are computed over these only, exactly as `list` reports
+    /// them to that caller, so they reveal nothing about other paths.
+    fn visible_rows_under<'a>(
+        &'a self,
+        prefix: &'a str,
+        caller: &'a Caller,
+    ) -> impl Iterator<Item = &'a FileState> + 'a {
+        self.entries_under(prefix)
+            .filter(|(path, _)| caller.can_access(path))
+            .map(|(_, row)| row)
     }
 }
 
@@ -189,11 +205,14 @@ struct CheckedInput<'a> {
 /// written.
 ///
 /// Order (first failure wins): (a) structural validation — paths, op count,
-/// one op per path, `expect` present (contract point 2), `.follia/` admin-only;
-/// (b) read preconditions and (c) folder preconditions (contract point 3);
-/// (d) ops in order — `expect` check (contract points 2 and 4), then the
-/// transformation, then size limits. Every change bumps the path's version,
-/// tombstones included, so a recreate continues the sequence (contract point 4).
+/// one op per path, `expect` present (contract point 2), permissions (every
+/// touched and read path inside the caller's globs, `.follia/` admin-only);
+/// (b) read preconditions and (c) folder preconditions (contract point 3),
+/// over the paths the caller can see; (d) ops in order — `expect` check
+/// (contract points 2 and 4), then the transformation, then size limits;
+/// (e) JSON Schema validation of the changed files (contract point 9).
+/// Every change bumps the path's version, tombstones included, so a
+/// recreate continues the sequence (contract point 4).
 pub fn evaluate_commit(
     input: &CommitInput,
     state: &StateView,
@@ -206,14 +225,16 @@ pub fn evaluate_commit(
         check_expect(path, expected, state.files.get(path))?;
     }
     for folder in &checked.folders {
-        check_folder(folder, state.rows_under(&folder.prefix))?;
+        check_folder(folder, state.visible_rows_under(&folder.prefix, caller))?;
     }
 
     let mut plan = PlanBuilder::new(limits, state);
     for op in &checked.ops {
-        apply_op(op, state, &mut plan)?;
+        apply_op(op, state, caller, &mut plan)?;
     }
-    Ok(plan.finish())
+    let plan = plan.finish();
+    check_changes(&plan.changes, state)?;
+    Ok(plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -241,12 +262,8 @@ fn validate_structure<'a>(
     let mut touched = BTreeSet::new();
     for op in &input.ops {
         let checked = check_op(op, state, caller)?;
+        check_permissions(&checked, caller)?;
         for path in checked.touched_paths() {
-            if is_reserved(path) && !caller.admin {
-                return Err(FolliaError::forbidden(format!(
-                    "{path} is under .follia/, which only admins can change"
-                )));
-            }
             if !touched.insert(path.to_string()) {
                 return Err(FolliaError::invalid(format!(
                     "{path} is touched by more than one operation in this commit"
@@ -258,7 +275,13 @@ fn validate_structure<'a>(
 
     let mut reads = Vec::with_capacity(input.reads.len());
     for read in &input.reads {
-        reads.push((normalize_path(&read.path)?, read.version));
+        let path = normalize_path(&read.path)?;
+        // A read precondition reports the current version (and a conflict
+        // the diff) of its path, so it is a read like any other.
+        if !caller.can_access(&path) {
+            return Err(outside_paths(&path));
+        }
+        reads.push((path, read.version));
     }
 
     let mut folders = Vec::with_capacity(input.folders.len());
@@ -278,6 +301,34 @@ fn validate_structure<'a>(
         reads,
         folders,
     })
+}
+
+/// Every path an op writes must be inside the caller's globs, and paths
+/// under `.follia/` need an admin ("Security, permissions and tenancy").
+fn check_permissions(op: &CheckedOp, caller: &Caller) -> Result<(), FolliaError> {
+    for path in op.touched_paths() {
+        if is_reserved(path) && !caller.admin {
+            return Err(FolliaError::forbidden(format!(
+                "{path} is under .follia/, which only admins can change"
+            )));
+        }
+        if caller.can_access(path) {
+            continue;
+        }
+        // A directory move names its prefix, not the file: the file may be
+        // one the caller cannot see.
+        return Err(match op {
+            CheckedOp::MoveDir { from_prefix, .. } => FolliaError::forbidden(format!(
+                "move_dir of {from_prefix} would move files outside this token's paths"
+            )),
+            _ => outside_paths(path),
+        });
+    }
+    Ok(())
+}
+
+fn outside_paths(path: &str) -> FolliaError {
+    FolliaError::forbidden(format!("{path} is outside this token's paths"))
 }
 
 fn check_op<'a>(
@@ -312,12 +363,11 @@ fn check_op<'a>(
             replacement,
             expect,
             expect_matches,
-            unchecked,
         } => CheckedOp::RegexReplace {
             path: normalize_path(path)?,
             pattern,
             replacement,
-            expect: regex_expect(path, *expect, *unchecked, caller)?,
+            expect: regex_expect(path, *expect, caller)?,
             expect_matches: *expect_matches,
         },
         Op::Patch { path, ops, expect } => CheckedOp::Patch {
@@ -375,23 +425,22 @@ fn require_expect(op: &str, path: &str, expect: Option<Expect>) -> Result<Expect
     })
 }
 
-/// Contract point 2: `regex_replace` may skip `expect` only when a non-agent
-/// caller explicitly opts out with `unchecked: true`.
+/// Contract point 2: `regex_replace` may skip the version check only when a
+/// non-agent caller explicitly opts out with `expect: "any"`. Returns None
+/// for the opt-out.
 fn regex_expect(
     path: &str,
-    expect: Option<Expect>,
-    unchecked: bool,
+    expect: Option<RegexExpect>,
     caller: &Caller,
 ) -> Result<Option<Expect>, FolliaError> {
-    if unchecked && caller.kind == Kind::Agent {
-        return Err(FolliaError::forbidden(format!(
-            "regex_replace on {path}: agents cannot use `unchecked`"
-        )));
+    match expect {
+        Some(RegexExpect::Any) if caller.kind == Kind::Agent => Err(FolliaError::invalid(format!(
+            "regex_replace on {path}: agents must pass the version they read; `expect: \"any\"` is only for people and backends"
+        ))),
+        Some(RegexExpect::Any) => Ok(None),
+        Some(RegexExpect::Expect(expect)) => Ok(Some(expect)),
+        None => require_expect("regex_replace", path, None).map(Some),
     }
-    if unchecked {
-        return Ok(expect);
-    }
-    require_expect("regex_replace", path, expect).map(Some)
 }
 
 /// Contract point 12: a directory move expands to per-file moves of every
@@ -433,7 +482,12 @@ fn check_move_dir<'a>(
 // (d) Applying ops
 // ---------------------------------------------------------------------------
 
-fn apply_op(op: &CheckedOp, state: &StateView, plan: &mut PlanBuilder) -> Result<(), FolliaError> {
+fn apply_op(
+    op: &CheckedOp,
+    state: &StateView,
+    caller: &Caller,
+    plan: &mut PlanBuilder,
+) -> Result<(), FolliaError> {
     match op {
         CheckedOp::Write {
             path,
@@ -502,7 +556,7 @@ fn apply_op(op: &CheckedOp, state: &StateView, plan: &mut PlanBuilder) -> Result
             expect_content_seq,
             moves,
         } => {
-            let current_seq = content_seq(state.rows_under(from_prefix));
+            let current_seq = content_seq(state.visible_rows_under(from_prefix, caller));
             if current_seq > *expect_content_seq {
                 return Err(FolliaError::Conflict(ConflictInfo::Folder {
                     prefix: from_prefix.clone(),
@@ -703,6 +757,7 @@ mod tests {
             identity: "ui".into(),
             kind: Kind::Human,
             admin: false,
+            paths: vec!["**".into()],
         }
     }
 

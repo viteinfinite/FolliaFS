@@ -3,13 +3,16 @@ import { describe, expect, it } from "vitest";
 
 import { migrate, SCHEMA_VERSION } from "../src/schema";
 
-function stubFor(namespace: string) {
-  return env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
+/** The stub of a namespace, created so that it has a schema. */
+async function created(namespace: string) {
+  const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
+  await stub.create(namespace);
+  return stub;
 }
 
 describe("schema", () => {
   it("creates exactly the expected tables", async () => {
-    const tables = await runInDurableObject(stubFor("schema-tables"), (_instance, state) =>
+    const tables = await runInDurableObject(await created("schema-tables"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
@@ -17,24 +20,34 @@ describe("schema", () => {
         .toArray()
         .map((row) => row.name),
     );
-    expect(tables).toEqual(["blobs", "commits", "connections", "file_versions", "files", "idempotency", "meta"]);
+    expect(tables).toEqual([
+      "blobs",
+      "commits",
+      "connections",
+      "file_versions",
+      "files",
+      "idempotency",
+      "meta",
+      "tokens",
+    ]);
   });
 
   it("seeds meta", async () => {
-    const meta = await runInDurableObject(stubFor("schema-meta"), (_instance, state) =>
+    const meta = await runInDurableObject(await created("schema-meta"), (_instance, state) =>
       state.storage.sql.exec<{ key: string; value: string }>("SELECT key, value FROM meta ORDER BY key").toArray(),
     );
     expect(meta).toEqual([
       { key: "epoch", value: "1" },
       { key: "history_budget_bytes", value: "2147483648" },
       { key: "history_floor_seq", value: "0" },
-      { key: "schema_version", value: "3" },
+      { key: "namespace", value: "schema-meta" },
+      { key: "schema_version", value: "4" },
     ]);
-    expect(SCHEMA_VERSION).toBe(3);
+    expect(SCHEMA_VERSION).toBe(4);
   });
 
   it("gives files a created_seq column", async () => {
-    const columns = await runInDurableObject(stubFor("schema-files"), (_instance, state) =>
+    const columns = await runInDurableObject(await created("schema-files"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>("SELECT name FROM pragma_table_info('files') ORDER BY cid")
         .toArray()
@@ -44,7 +57,7 @@ describe("schema", () => {
   });
 
   it("gives commits a reverts_seq column", async () => {
-    const columns = await runInDurableObject(stubFor("schema-commits"), (_instance, state) =>
+    const columns = await runInDurableObject(await created("schema-commits"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>("SELECT name FROM pragma_table_info('commits') ORDER BY cid")
         .toArray()
@@ -53,18 +66,78 @@ describe("schema", () => {
     expect(columns).toEqual(["seq", "epoch", "author", "kind", "message", "created_at", "reverts_seq"]);
   });
 
-  it("gives connections only a connection id and the caller", async () => {
-    const columns = await runInDurableObject(stubFor("schema-connections"), (_instance, state) =>
+  it("gives connections only a connection id, the caller and its token", async () => {
+    const columns = await runInDurableObject(await created("schema-connections"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>("SELECT name FROM pragma_table_info('connections') ORDER BY cid")
         .toArray()
         .map((row) => row.name),
     );
-    expect(columns).toEqual(["conn_id", "identity", "kind", "admin", "access", "opened_at"]);
+    expect(columns).toEqual([
+      "conn_id",
+      "identity",
+      "kind",
+      "admin",
+      "access",
+      "opened_at",
+      "paths",
+      "token_id",
+      "expires_at",
+    ]);
+  });
+
+  it("keeps token hashes, never secrets, with a unique index on the hash", async () => {
+    const columns = await runInDurableObject(await created("schema-tokens"), (_instance, state) =>
+      state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM pragma_table_info('tokens') ORDER BY cid")
+        .toArray()
+        .map((row) => row.name),
+    );
+    expect(columns).toEqual([
+      "id",
+      "token_hash",
+      "name",
+      "kind",
+      "access",
+      "paths",
+      "admin",
+      "created_by",
+      "created_at",
+      "expires_at",
+      "revoked_at",
+    ]);
+  });
+
+  it("upgrades a version 3 namespace in place, keeping its data", async () => {
+    const result = await runInDurableObject(await created("schema-upgrade"), (_instance, state) => {
+      const sql = state.storage.sql;
+      // Take the namespace back to version 3, as CP7 left it, with a
+      // connection opened by a static token.
+      sql.exec("DROP TABLE tokens");
+      for (const column of ["paths", "token_id", "expires_at"]) {
+        sql.exec(`ALTER TABLE connections DROP COLUMN ${column}`);
+      }
+      sql.exec("UPDATE meta SET value = '3' WHERE key = 'schema_version'");
+      sql.exec(
+        "INSERT INTO connections (conn_id, identity, kind, admin, access, opened_at) VALUES ('c1', 'alice', 'human', 0, 'write', 1)",
+      );
+
+      migrate(state.storage);
+      return {
+        version: sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'").one().value,
+        connection: sql.exec("SELECT identity, paths, token_id, expires_at FROM connections").toArray(),
+        tokens: sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM tokens").one().count,
+      };
+    });
+    expect(result).toEqual({
+      version: "4",
+      connection: [{ identity: "alice", paths: '["**"]', token_id: null, expires_at: null }],
+      tokens: 0,
+    });
   });
 
   it("indexes file_versions by commit seq", async () => {
-    const indexes = await runInDurableObject(stubFor("schema-indexes"), (_instance, state) =>
+    const indexes = await runInDurableObject(await created("schema-indexes"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'file_versions' AND sql IS NOT NULL")
         .toArray()
@@ -74,13 +147,13 @@ describe("schema", () => {
   });
 
   it("is idempotent when run again", async () => {
-    const version = await runInDurableObject(stubFor("schema-again"), (_instance, state) => {
+    const version = await runInDurableObject(await created("schema-again"), (_instance, state) => {
       migrate(state.storage);
       migrate(state.storage);
       return state.storage.sql
         .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
         .one().value;
     });
-    expect(version).toBe("3");
+    expect(version).toBe("4");
   });
 });

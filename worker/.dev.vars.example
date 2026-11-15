@@ -1,6 +1,8 @@
 # Copy to .dev.vars (gitignored) for `pnpm dev`. Phase 0 dev tokens only:
 # never reuse these values anywhere real.
 # Grants: an agent writer, a human writer, a read-only reader and an admin
-# (who can bump the epoch), all on the `demo` namespace. See
+# (who can create the namespace, bump its epoch and issue tokens), all on
+# the `demo` namespace. Static tokens are the bootstrap and break-glass
+# path; per-writer tokens are issued with `follia token create`. See
 # worker/src/auth.ts for the format.
 FOLLIA_DEV_TOKENS='{"dev-agent-token":{"identity":"claude-agent","kind":"agent","admin":false,"access":"write","namespaces":["demo"]},"dev-human-token":{"identity":"alice-ui","kind":"human","admin":false,"access":"write","namespaces":["demo"]},"dev-reader-token":{"identity":"reader","kind":"human","admin":false,"access":"read","namespaces":["demo"]},"dev-admin-token":{"identity":"admin","kind":"human","admin":true,"access":"write","namespaces":["demo"]}}'

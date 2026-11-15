@@ -3,9 +3,10 @@
 //! pipelined: callers do not wait for each other's replies.
 //!
 //! The server also sends frames of its own, with an `op` and no `id`:
-//! `hello` when the connection opens (its epoch and head seq), and
+//! `hello` when the connection opens (its epoch and head seq),
 //! `epoch_changed` just before it closes the connection because the
-//! namespace was restored (contract point 11).
+//! namespace was restored (contract point 11), and `forbidden` just before
+//! it closes the connection because the token expired or was revoked.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +29,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::error::{ClientError, ErrorStatus, ServerError};
 use crate::types::{
     BatchRequest, BatchResult, BlameRequest, BlameResult, CommitRequest, CommitResult, ListResult,
-    LogRequest, LogResult, ReadRequest, ReadResult, RevertRequest,
+    LogRequest, LogResult, ReadRequest, ReadResult, RevertRequest, RevokedToken,
+    TokenCreateRequest, TokenList,
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -60,6 +62,8 @@ struct Waiters {
     closed: Option<String>,
     /// The new epoch, when the server announced one before closing.
     epoch_changed: Option<u64>,
+    /// The server's `forbidden` frame, when it refused the token before closing.
+    forbidden: Option<Value>,
     /// Receives the `hello` frame; taken when it arrives.
     hello: Option<oneshot::Sender<Hello>>,
 }
@@ -69,10 +73,16 @@ impl Waiters {
     /// `epoch_changed` when the server announced a new epoch, a transport
     /// error otherwise.
     fn closed_error(&self, reason: &str) -> ClientError {
-        match self.epoch_changed {
-            Some(epoch) => ClientError::Server(ServerError::epoch_changed(epoch)),
-            None => ClientError::Transport(reason.to_string()),
+        if let Some(epoch) = self.epoch_changed {
+            return ClientError::Server(ServerError::epoch_changed(epoch));
         }
+        if let Some(frame) = &self.forbidden {
+            let message = frame.get("message").cloned().unwrap_or(Value::Null);
+            return ClientError::Server(ServerError::from_body(
+                json!({ "status": "forbidden", "message": message }),
+            ));
+        }
+        ClientError::Transport(reason.to_string())
     }
 }
 
@@ -80,8 +90,9 @@ impl Client {
     /// Opens `<url>/v1/ns/<namespace>/ws` with `Authorization: Bearer <token>`
     /// and waits for the server's `hello` frame.
     ///
-    /// A 401 or 403 on the handshake is a `forbidden` server error; any other
-    /// failure is a transport error. The token is never part of an error.
+    /// A 401 or 403 on the handshake is a `forbidden` server error, a 404
+    /// (the namespace does not exist) a `not_found` one; any other failure
+    /// is a transport error. The token is never part of an error.
     pub async fn connect(url: &str, namespace: &str, token: &str) -> Result<Client, ClientError> {
         let endpoint = format!("{}/v1/ns/{}/ws", url.trim_end_matches('/'), namespace);
         let mut request = endpoint
@@ -196,6 +207,29 @@ impl Client {
         let args = serde_json::to_value(request)
             .map_err(|error| ClientError::Protocol(format!("cannot encode revert: {error}")))?;
         self.typed_request("revert", args).await
+    }
+
+    /// `token_create`: issues a token (admins only). The result carries the
+    /// secret, the only time the server ever returns it.
+    pub async fn token_create(
+        &self,
+        request: &TokenCreateRequest,
+    ) -> Result<crate::IssuedToken, ClientError> {
+        let args = serde_json::to_value(request).map_err(|error| {
+            ClientError::Protocol(format!("cannot encode token_create: {error}"))
+        })?;
+        self.typed_request("token_create", args).await
+    }
+
+    /// `token_list`: every token of the namespace, without secrets (admins only).
+    pub async fn token_list(&self) -> Result<TokenList, ClientError> {
+        self.typed_request("token_list", json!({})).await
+    }
+
+    /// `token_revoke`: revokes a token and closes its sockets (admins only).
+    pub async fn token_revoke(&self, token_id: &str) -> Result<RevokedToken, ClientError> {
+        self.typed_request("token_revoke", json!({ "token_id": token_id }))
+            .await
     }
 
     /// Sends one request and waits for its reply. `args` must be a JSON
@@ -320,6 +354,9 @@ fn handle_event(waiters: &Mutex<Waiters>, frame: Value) {
         Some("epoch_changed") => {
             waiters.epoch_changed = frame.get("epoch").and_then(Value::as_u64);
         }
+        Some("forbidden") => {
+            waiters.forbidden = Some(frame);
+        }
         _ => {}
     }
 }
@@ -337,7 +374,9 @@ fn reply_of(mut frame: Value) -> Reply {
     }
 }
 
-/// Maps a failed handshake: 401/403 become `forbidden` with the server's body.
+/// Maps a failed handshake: 401/403 become `forbidden` with the server's
+/// body; another status with a structured error body (404 for a namespace
+/// that does not exist) becomes that error.
 fn handshake_error(error: tungstenite::Error) -> ClientError {
     let tungstenite::Error::Http(response) = error else {
         return ClientError::Transport(error.to_string());
@@ -358,7 +397,12 @@ fn handshake_error(error: tungstenite::Error) -> ClientError {
             body,
         });
     }
-    ClientError::Transport(format!("handshake failed with HTTP {status}: {body_text}"))
+    match serde_json::from_str::<Value>(&body_text) {
+        Ok(body) if body.get("status").and_then(Value::as_str).is_some() => {
+            ClientError::Server(ServerError::from_body(body))
+        }
+        _ => ClientError::Transport(format!("handshake failed with HTTP {status}: {body_text}")),
+    }
 }
 
 #[cfg(test)]
@@ -477,6 +521,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forbidden_frame_fails_requests_as_forbidden() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_hello(&mut socket, 1).await;
+            let _ = socket.next().await;
+            let notice =
+                json!({"op": "forbidden", "message": "this token was revoked"}).to_string();
+            socket.send(Message::text(notice)).await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let client = Client::connect(&url, "test", "token").await.unwrap();
+        match client.request("read", json!({})).await {
+            Err(ClientError::Server(error)) => {
+                assert_eq!(error.status, ErrorStatus::Forbidden);
+                assert_eq!(error.body["message"], "this token was revoked");
+            }
+            other => panic!("expected forbidden, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn connect_fails_without_hello() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -510,6 +578,20 @@ mod tests {
                 assert_eq!(error.body["message"], "a valid token is required");
             }
             other => panic!("expected forbidden, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handshake_404_is_not_found() {
+        let response = tungstenite::http::Response::builder()
+            .status(404)
+            .body(Some(
+                br#"{"status":"not_found","message":"namespace x does not exist"}"#.to_vec(),
+            ))
+            .unwrap();
+        match handshake_error(tungstenite::Error::Http(Box::new(response))) {
+            ClientError::Server(error) => assert_eq!(error.status, ErrorStatus::NotFound),
+            other => panic!("expected not_found, got {other:?}"),
         }
     }
 

@@ -10,10 +10,14 @@
 // With `at_seq`, every file is read as of that commit (contract point 8): a
 // snapshot, which never falls back to current content. The epoch check for
 // snapshots is done before the request gets here (src/epoch.ts).
+//
+// Every path must be inside the caller's globs; otherwise the whole read is
+// `forbidden` (src/path-scope.ts).
 
 import { unifiedDiff } from "../core";
 import { snapshotExpired } from "../epoch";
-import { invalid, isObject } from "../protocol";
+import { PathScope } from "../path-scope";
+import { type AuthenticatedCaller, invalid, isObject } from "../protocol";
 import type { NamespaceStore } from "../storage";
 import { normalizedPath, parseAtSeq } from "./args";
 
@@ -45,8 +49,12 @@ interface PathRequest {
   since_version?: number;
 }
 
-export function read(store: NamespaceStore, args: Record<string, unknown>): ReadResult {
+export function read(store: NamespaceStore, caller: AuthenticatedCaller, args: Record<string, unknown>): ReadResult {
   const requests = parsePaths(args.paths);
+  const scope = PathScope.of(caller);
+  for (const request of requests) {
+    scope.require(request.path);
+  }
   const epoch = store.epoch();
   if (args.at_seq === undefined) {
     return { files: requests.map((request) => readCurrent(store, request)), epoch };

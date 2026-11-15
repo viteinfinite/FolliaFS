@@ -12,7 +12,8 @@
 //
 // Responses with status 200 are stored in the Workers Cache under keys that
 // exclude the Worker version (src/site/http.ts). Nothing here writes to the
-// namespace: the Durable Object calls are read-only lookups.
+// namespace: the Durable Object calls are read-only lookups, and a namespace
+// that was never created answers 404 without being created.
 
 import type { NamespaceDO } from "../namespace-do";
 import { contentTypeFor, isCss, isHtml } from "./content-types";
@@ -136,6 +137,10 @@ async function servePage(request: Request, site: Site, encodedPath: string): Pro
   }
 
   const current = await site.stub.siteFile(site.namespace, [...page.candidates, NOT_FOUND_PAGE]);
+  if (current === null) {
+    // The namespace was never created.
+    return plainStatus(404, "Not Found");
+  }
   const file = current.file;
   if (file === undefined) {
     return plainStatus(404, "Not Found");

@@ -15,7 +15,8 @@
 
 import { blameLines } from "../core";
 import { snapshotExpired } from "../epoch";
-import { invalid, OpError } from "../protocol";
+import { PathScope } from "../path-scope";
+import { type AuthenticatedCaller, invalid, OpError } from "../protocol";
 import type { CommitInfo, HistoryVersion, NamespaceStore } from "../storage";
 import type { BlameVersion } from "../types";
 import { normalizedPath, parseAtSeq } from "./args";
@@ -55,11 +56,12 @@ interface Walk {
   truncated: boolean;
 }
 
-export function blame(store: NamespaceStore, args: Record<string, unknown>): BlameResult {
+export function blame(store: NamespaceStore, caller: AuthenticatedCaller, args: Record<string, unknown>): BlameResult {
   if (typeof args.path !== "string") {
     throw invalid("blame needs `path`: a file path");
   }
   const path = normalizedPath(args.path);
+  PathScope.of(caller).require(path);
   const atSeq = args.at_seq === undefined ? store.headSeq() : parseAtSeq(store, args.at_seq);
   const floor = store.historyFloorSeq();
   if (atSeq < floor) {

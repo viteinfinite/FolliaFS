@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use follia_core::Expect;
 
 use crate::exit::EXIT_CODES_HELP;
@@ -11,8 +11,8 @@ use crate::exit::EXIT_CODES_HELP;
 #[command(
     name = "follia",
     version,
-    about = "Read, list, commit and audit files in a Follia namespace.",
-    long_about = "Read, list, commit and audit files in a Follia namespace.\n\n\
+    about = "Read, list, commit and audit files in a Follia namespace; manage its tokens.",
+    long_about = "Read, list, commit and audit files in a Follia namespace; manage its tokens.\n\n\
         Set FOLLIA_TOKEN and FOLLIA_NS (and FOLLIA_URL, default ws://localhost:8787). \
         With FOLLIA_SESSION set to a file path, the CLI records the version of every file \
         you read and every folder you list, uses them as the base of your writes, and \
@@ -71,6 +71,81 @@ pub enum Command {
     /// Undo a commit with a new commit; fails with a conflict if a path
     /// changed after it.
     Revert(RevertArgs),
+    /// Issue, list and revoke the namespace's tokens (admin tokens only).
+    #[command(subcommand)]
+    Token(TokenCommand),
+    /// Create the namespace (static admin token only).
+    #[command(subcommand)]
+    Namespace(NamespaceCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenCommand {
+    /// Issue a token and print it once, with its secret, as JSON on stdout.
+    Create(TokenCreateArgs),
+    /// List the namespace's tokens (never their secrets).
+    List,
+    /// Revoke a token; its open connections are closed.
+    Revoke(TokenRevokeArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NamespaceCommand {
+    /// Create FOLLIA_NS; succeeds with "created": false when it exists.
+    Create,
+}
+
+/// Who a token is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TokenKind {
+    Agent,
+    Human,
+    Backend,
+}
+
+impl TokenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenKind::Agent => "agent",
+            TokenKind::Human => "human",
+            TokenKind::Backend => "backend",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TokenCreateArgs {
+    /// The identity recorded on every commit made with the token.
+    #[arg(long)]
+    pub name: String,
+
+    /// Who the token is for: agents cannot opt out of version checks.
+    #[arg(long, value_enum)]
+    pub kind: TokenKind,
+
+    /// Read and list only; no commits.
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// A path glob the token covers (repeatable; `*` within a segment, `**`
+    /// across segments). Default: every path.
+    #[arg(long = "path", value_name = "GLOB")]
+    pub paths: Vec<String>,
+
+    /// The token can manage tokens and change `.follia/` (needs every path,
+    /// write access).
+    #[arg(long, conflicts_with_all = ["read_only", "paths"])]
+    pub admin: bool,
+
+    /// Lifetime: N followed by s, m, h or d (at most 365d).
+    #[arg(long, value_name = "DURATION", default_value = "30d", value_parser = parse_duration)]
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TokenRevokeArgs {
+    /// The token's id (`tok_…`, see `follia token list`).
+    pub id: String,
 }
 
 /// Flags shared by the single-path write commands.
@@ -177,6 +252,11 @@ pub struct RegexArgs {
     /// Fail with match_count unless the pattern matches exactly N times.
     #[arg(long)]
     pub expect_matches: Option<usize>,
+
+    /// Replace in whatever version is current, without a version check
+    /// (`expect: "any"`). Refused for agent tokens.
+    #[arg(long, conflicts_with = "expect")]
+    pub any_version: bool,
 
     #[command(flatten)]
     pub flags: WriteFlags,
@@ -288,6 +368,22 @@ pub struct RevertArgs {
     pub idempotency_key: Option<String>,
 }
 
+/// `--expires-in`: a number of seconds, minutes, hours or days (`30d`).
+fn parse_duration(value: &str) -> Result<u64, String> {
+    let usage = || format!("`{value}` is not a duration such as 90s, 30m, 12h or 30d");
+    let split = value.len().checked_sub(1).ok_or_else(usage)?;
+    let (number, unit) = value.split_at(split);
+    let count: u64 = number.parse().map_err(|_| usage())?;
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(usage()),
+    };
+    count.checked_mul(seconds_per_unit).ok_or_else(usage)
+}
+
 /// `--expect`: a version number or `absent`.
 fn parse_expect(value: &str) -> Result<Expect, String> {
     if value == "absent" {
@@ -355,6 +451,47 @@ mod tests {
         };
         assert_eq!(args.seq, 7);
         assert_eq!(args.paths, ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn durations_parse() {
+        assert_eq!(parse_duration("90s"), Ok(90));
+        assert_eq!(parse_duration("30m"), Ok(1800));
+        assert_eq!(parse_duration("12h"), Ok(43_200));
+        assert_eq!(parse_duration("30d"), Ok(2_592_000));
+        for bad in ["", "d", "30", "3w", "-1d", "1.5h"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn token_create_takes_repeated_paths() {
+        let parsed = Cli::try_parse_from([
+            "follia",
+            "token",
+            "create",
+            "--name",
+            "bot",
+            "--kind",
+            "agent",
+            "--path",
+            "talks/**",
+            "--path",
+            "data/*.json",
+            "--read-only",
+        ])
+        .unwrap();
+        let Command::Token(TokenCommand::Create(args)) = parsed.command else {
+            panic!("expected token create");
+        };
+        assert_eq!(args.paths, ["talks/**", "data/*.json"]);
+        assert!(args.read_only);
+        assert_eq!(args.kind, TokenKind::Agent);
+        assert_eq!(args.expires_in, 30 * 86_400);
+        let admin_with_paths = Cli::try_parse_from([
+            "follia", "token", "create", "--name", "x", "--kind", "human", "--admin", "--path", "a",
+        ]);
+        assert!(admin_with_paths.is_err());
     }
 
     #[test]

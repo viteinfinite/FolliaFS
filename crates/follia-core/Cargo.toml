@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 hex = "0.4"
+# JSON Schema validation of commits (contract point 9). Default features off:
+# no HTTP or file retrieval of remote `$ref`s, no TLS stack, no IDNA tables.
+jsonschema = { version = "0.61", default-features = false }
 json-patch = { version = "4", default-features = false }
 miniz_oxide = "0.9"
 # Unicode-aware \w, \d, \s, \b and case folding are kept; the \p{...}

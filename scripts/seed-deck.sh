@@ -8,8 +8,9 @@
 #   scripts/seed-deck.sh
 #
 # Environment: FOLLIA_URL (default ws://localhost:8787), FOLLIA_NS (default
-# demo), AGENT_TOKEN (default: the example agent token). Safe to rerun: each
-# file is read first, so it is created when absent and overwritten at the
+# demo), AGENT_TOKEN and ADMIN_TOKEN (default: the example tokens). Safe to
+# rerun: the namespace is created only if it does not exist, and each file
+# is read first, so it is created when absent and overwritten at the
 # version just read otherwise (which resets the gate demo's changes).
 
 set -euo pipefail
@@ -19,6 +20,7 @@ EXAMPLE="$ROOT/examples/deck"
 export FOLLIA_URL="${FOLLIA_URL:-ws://localhost:8787}"
 export FOLLIA_NS="${FOLLIA_NS:-demo}"
 export FOLLIA_TOKEN="${AGENT_TOKEN:-dev-agent-token}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-dev-admin-token}"
 
 if ! curl -sf "${FOLLIA_URL/#ws/http}/health" >/dev/null; then
   echo "No server at $FOLLIA_URL: start it with \`pnpm dev\` in worker/." >&2
@@ -31,6 +33,9 @@ FOLLIA="$ROOT/target/debug/follia"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export FOLLIA_SESSION="$WORK/seed-session.json"
+
+# Namespaces must exist before use; creating one that exists is a no-op.
+FOLLIA_TOKEN="$ADMIN_TOKEN" FOLLIA_SESSION="" "$FOLLIA" namespace create >/dev/null
 
 # Source file in examples/deck/ → path in the namespace. The deck lives
 # under deck/; the 404 page and the data are at the namespace root.

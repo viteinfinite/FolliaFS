@@ -349,6 +349,63 @@ impl RevertRequest {
     }
 }
 
+/// A `token_create` request (worker/src/tokens/ops.ts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCreateRequest {
+    /// The identity recorded on every commit made with the token.
+    pub name: String,
+    /// `agent`, `human` or `backend`.
+    pub kind: String,
+    /// `read` or `write`.
+    pub access: String,
+    /// Path globs the token covers (`**` for every path).
+    pub paths: Vec<String>,
+    pub admin: bool,
+    /// Lifetime in seconds, from 60 to one year.
+    pub expires_in: u64,
+}
+
+/// A token as listed: everything but its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Token {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub access: String,
+    pub paths: Vec<String>,
+    pub admin: bool,
+    pub created_by: String,
+    /// Milliseconds since the Unix epoch.
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub revoked_at: Option<u64>,
+    /// `active`, `expired` or `revoked` (in `token_list` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// A new token with its secret, returned once by `token_create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    /// The secret: what goes in `FOLLIA_TOKEN`.
+    pub token: String,
+    #[serde(flatten)]
+    pub info: Token,
+}
+
+/// The result of `token_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenList {
+    pub tokens: Vec<Token>,
+}
+
+/// The result of `token_revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedToken {
+    pub id: String,
+    pub revoked_at: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +563,21 @@ mod tests {
             RevertRequest::new(4).idempotency_key,
             request.idempotency_key
         );
+    }
+
+    #[test]
+    fn issued_tokens_keep_their_secret_beside_the_listed_fields() {
+        let issued: IssuedToken = serde_json::from_value(json!({
+            "token": "fol_x", "id": "tok_1", "name": "bot", "kind": "agent", "access": "write",
+            "paths": ["**"], "admin": false, "created_by": "admin", "created_at": 1,
+            "expires_at": 2, "revoked_at": null
+        }))
+        .unwrap();
+        assert_eq!(issued.token, "fol_x");
+        assert_eq!(issued.info.name, "bot");
+        assert_eq!(issued.info.status, None);
+        let value = serde_json::to_value(&issued).unwrap();
+        assert_eq!(value["token"], "fol_x");
+        assert_eq!(value["id"], "tok_1");
     }
 }

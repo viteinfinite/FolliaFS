@@ -78,6 +78,43 @@ pub fn normalize_prefix(raw: &str) -> String {
     Envelope::from_result(follia_core::normalize_prefix(raw)).to_json()
 }
 
+/// Checks and normalizes a path glob (`*` within a segment, `**` across
+/// segments). Returns `{"ok": "<glob>"}` or `{"err": <FolliaError>}`.
+#[wasm_bindgen]
+pub fn normalize_glob(raw: &str) -> String {
+    Envelope::from_result(follia_core::normalize_glob(raw)).to_json()
+}
+
+/// For each of `paths_json` (normalized paths), whether it matches one of
+/// `globs_json` (normalized globs). One call for a whole listing, so the
+/// globs cross the boundary once. Returns `{"ok": [true, false, ...]}` or
+/// `{"err": <FolliaError>}`.
+#[wasm_bindgen]
+pub fn paths_visible(globs_json: &str, paths_json: &str) -> String {
+    Envelope::from_result(paths_visible_json(globs_json, paths_json)).to_json()
+}
+
+fn paths_visible_json(globs_json: &str, paths_json: &str) -> Result<Vec<bool>, FolliaError> {
+    let globs: Vec<String> = parse_arg("globs", globs_json)?;
+    let paths: Vec<String> = parse_arg("paths", paths_json)?;
+    Ok(paths
+        .iter()
+        .map(|path| follia_core::any_glob_matches(&globs, path))
+        .collect())
+}
+
+/// Whether every path under `prefix` (normalized, `""` for the root) matches
+/// one of `globs_json`. Conservative: false means "check each path".
+/// Returns `{"ok": true|false}` or `{"err": <FolliaError>}`.
+#[wasm_bindgen]
+pub fn globs_cover_prefix(globs_json: &str, prefix: &str) -> String {
+    Envelope::from_result(
+        parse_arg::<Vec<String>>("globs", globs_json)
+            .map(|globs| follia_core::globs_cover_prefix(&globs, prefix)),
+    )
+    .to_json()
+}
+
 /// Blob bytes to store, whether they are deflate-compressed, and the UTF-8
 /// size of the original content. Read the fields, then call `free()`.
 #[wasm_bindgen(getter_with_clone)]
@@ -264,6 +301,40 @@ mod tests {
         assert_eq!(parse(&normalize_prefix("talks")), json!({"ok": "talks/"}));
         assert_eq!(parse(&normalize_prefix("")), json!({"ok": ""}));
         assert_eq!(parse(&normalize_prefix("../x"))["err"]["status"], "invalid");
+    }
+
+    #[test]
+    fn globs_cross_the_boundary() {
+        assert_eq!(
+            parse(&normalize_glob("talks/**")),
+            json!({"ok": "talks/**"})
+        );
+        assert_eq!(parse(&normalize_glob("a**"))["err"]["status"], "invalid");
+        assert_eq!(
+            parse(&paths_visible(
+                r#"["talks/**"]"#,
+                r#"["talks/a.md","deck/x"]"#
+            )),
+            json!({"ok": [true, false]})
+        );
+        assert_eq!(parse(&paths_visible("{", "[]"))["err"]["status"], "invalid");
+        assert_eq!(
+            parse(&globs_cover_prefix(r#"["talks/**"]"#, "talks/")),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            parse(&globs_cover_prefix(r#"["talks/**"]"#, "")),
+            json!({"ok": false})
+        );
+    }
+
+    #[test]
+    fn evaluate_commit_enforces_globs() {
+        let scoped = r#"{"identity":"a","kind":"agent","admin":false,"paths":["talks/**"]}"#;
+        let input =
+            r#"{"ops":[{"op":"write","path":"deck/a.md","content":"x","expect":"absent"}]}"#;
+        let out = parse(&evaluate_commit(input, EMPTY_STATE, scoped, "null"));
+        assert_eq!(out["err"]["status"], "forbidden");
     }
 
     #[test]

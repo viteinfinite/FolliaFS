@@ -15,7 +15,7 @@ import {
 } from "../src/core";
 import type { Caller, StateView } from "../src/types";
 
-const AGENT: Caller = { identity: "agent-1", kind: "agent", admin: false };
+const AGENT: Caller = { identity: "agent-1", kind: "agent", admin: false, paths: ["**"] };
 const EMPTY_STATE: StateView = { files: {}, contents: {} };
 
 describe("core (WASM)", () => {
