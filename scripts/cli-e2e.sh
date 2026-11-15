@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# End-to-end checks of the `follia` CLI against a running worker.
+#
+# Usage, with `pnpm dev` running in worker/ and worker/.dev.vars copied from
+# the example (dev-agent-token, dev-human-token, dev-reader-token):
+#
+#   scripts/cli-e2e.sh
+#
+# Environment: FOLLIA_URL (default ws://localhost:8787), FOLLIA_NS (default
+# demo), AGENT_TOKEN, HUMAN_TOKEN, READER_TOKEN (default: the example tokens).
+# Every run writes under its own `cli-e2e-<time>-<pid>/` folder and uses
+# fresh session files for an agent and a human, so it can be rerun.
+# Prints one PASS/FAIL line per scenario; exits non-zero if any failed.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export FOLLIA_URL="${FOLLIA_URL:-ws://localhost:8787}"
+export FOLLIA_NS="${FOLLIA_NS:-demo}"
+AGENT_TOKEN="${AGENT_TOKEN:-dev-agent-token}"
+HUMAN_TOKEN="${HUMAN_TOKEN:-dev-human-token}"
+READER_TOKEN="${READER_TOKEN:-dev-reader-token}"
+
+HEALTH_URL="${FOLLIA_URL/#ws/http}/health"
+if ! curl -sf "$HEALTH_URL" >/dev/null; then
+  echo "No server at $FOLLIA_URL: start it with \`pnpm dev\` in worker/." >&2
+  exit 1
+fi
+
+cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p follia-cli
+FOLLIA="$ROOT/target/debug/follia"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+RUN="cli-e2e-$(date +%s)-$$"
+AGENT_SESSION="$WORK/sessions/agent.json"
+HUMAN_SESSION="$WORK/sessions/human.json"
+
+# --- helpers -----------------------------------------------------------------
+
+agent() { FOLLIA_TOKEN="$AGENT_TOKEN" FOLLIA_SESSION="$AGENT_SESSION" "$FOLLIA" "$@"; }
+human() { FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="$HUMAN_SESSION" "$FOLLIA" "$@"; }
+reader() { FOLLIA_TOKEN="$READER_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
+stranger() { FOLLIA_TOKEN="not-a-token" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
+
+# run CMD...: runs a command without stopping the script; sets OUT (stdout),
+# ERR (stderr) and CODE (exit code). Stdin is passed through.
+run() {
+  set +e
+  OUT="$("$@" 2>"$WORK/stderr")"
+  CODE=$?
+  set -e
+  ERR="$(cat "$WORK/stderr")"
+}
+
+# jget JSON KEY...: the value at a path of keys and array indexes
+# (`jget "$OUT" files 0 version`), raw for strings, `null` when missing.
+# Uses jq when installed, python3 otherwise.
+jget() {
+  local json="$1"
+  shift
+  if command -v jq >/dev/null 2>&1; then
+    jq -r 'getpath($ARGS.positional | map(tonumber? // .))' --args "$@" <<<"$json"
+  else
+    python3 -c '
+import json, sys
+value = json.loads(sys.argv[1])
+for key in sys.argv[2:]:
+    try:
+        value = value[int(key)] if isinstance(value, list) else value[key]
+    except (KeyError, IndexError, ValueError, TypeError):
+        value = None
+        break
+print("null" if value is None else value if isinstance(value, str) else json.dumps(value))
+' "$json" "$@"
+  fi
+}
+
+FAILED=0
+scenario() {
+  CURRENT="$1"
+  SCENARIO_OK=1
+}
+check() { # check LABEL ACTUAL EXPECTED
+  if [[ "$2" != "$3" ]]; then
+    echo "  $CURRENT: $1: expected [$3], got [$2]"
+    echo "  stdout: $OUT"
+    echo "  stderr: $ERR"
+    SCENARIO_OK=0
+  fi
+}
+check_contains() { # check_contains LABEL HAYSTACK NEEDLE
+  if [[ "$2" != *"$3"* ]]; then
+    echo "  $CURRENT: $1: [$3] not found"
+    echo "  stdout: $OUT"
+    echo "  stderr: $ERR"
+    SCENARIO_OK=0
+  fi
+}
+done_scenario() {
+  if ((SCENARIO_OK)); then
+    echo "PASS $CURRENT"
+  else
+    echo "FAIL $CURRENT"
+    FAILED=1
+  fi
+}
+
+# read_raw WHO PATH: `follia read --raw` into $WORK/raw.out and $WORK/raw.err.
+read_raw() {
+  set +e
+  "$1" read --raw "$2" >"$WORK/raw.out" 2>"$WORK/raw.err"
+  CODE=$?
+  set -e
+  OUT="$(cat "$WORK/raw.err")"
+  ERR=""
+}
+
+same_bytes() { # same_bytes FILE_A FILE_B → "same" or "different"
+  if cmp -s "$1" "$2"; then echo same; else echo different; fi
+}
+
+echo "follia CLI end-to-end: $FOLLIA_URL, namespace $FOLLIA_NS, folder $RUN/"
+
+# --- UC1.1: the agent creates, reads and edits a file -------------------------
+
+scenario "UC1.1 agent creates, reads and edits a file; versions increment"
+DRAFT="$RUN/talks/draft.md"
+# Two trailing newlines, to check content passes through byte for byte.
+printf -- '---\ntitle: Files for agents\n---\n\nFirst draft.\n\n' >"$WORK/draft.md"
+run agent write --create "$DRAFT" -m "draft the talk" <"$WORK/draft.md"
+check "create exit" "$CODE" 0
+check "created version" "$(jget "$OUT" files 0 version)" 1
+run agent read "$DRAFT"
+check "read exit" "$CODE" 0
+check "read version" "$(jget "$OUT" files 0 version)" 1
+read_raw agent "$DRAFT"
+check "raw exit" "$CODE" 0
+check "raw content is byte-exact" "$(same_bytes "$WORK/raw.out" "$WORK/draft.md")" same
+check "raw header version" "$(jget "$OUT" version)" 1
+run agent edit "$DRAFT" --old "First draft." --new "Second draft."
+check "edit exit" "$CODE" 0
+check "edited version" "$(jget "$OUT" files 0 version)" 2
+check "session saw v2" "$(jget "$(cat "$AGENT_SESSION")" seen "$DRAFT")" 2
+done_scenario
+
+# --- UC1.3: both read v1, the human edits, the agent's stale edit exits 3 -----
+
+scenario "UC1.3 stale agent edit exits 3 with a diff; retry after read succeeds"
+TALK="$RUN/talks/my-talk.md"
+cat >"$WORK/talk.md" <<'EOF'
+---
+title: Files for agents
+---
+
+An abstract about files.
+Agents and humans edit them.
+Nobody overwrites anybody.
+EOF
+run agent write --create "$TALK" <"$WORK/talk.md"
+check "create exit" "$CODE" 0
+run agent read "$TALK"
+check "agent read v1" "$(jget "$OUT" files 0 version)" 1
+run human read "$TALK"
+check "human read v1" "$(jget "$OUT" files 0 version)" 1
+run human edit "$TALK" --old "An abstract about files." --new "An abstract about shared, live files." -m "sharpen the abstract"
+check "human edit exit" "$CODE" 0
+check "human edit version" "$(jget "$OUT" files 0 version)" 2
+run agent edit "$TALK" --old "Nobody overwrites anybody." --new "Nobody overwrites anybody, ever." -m "punchier ending"
+check "stale agent edit exit" "$CODE" 3
+check "conflict status" "$(jget "$OUT" status)" conflict
+check "conflict current_version" "$(jget "$OUT" current_version)" 2
+check_contains "conflict diff" "$(jget "$OUT" diff)" "+An abstract about shared, live files."
+check_contains "conflict commits" "$(jget "$OUT" commits 0 message)" "sharpen the abstract"
+check_contains "stderr hint" "$ERR" "follia read $TALK"
+check "session still at v1" "$(jget "$(cat "$AGENT_SESSION")" seen "$TALK")" 1
+run agent read "$TALK"
+check "agent re-read v2" "$(jget "$OUT" files 0 version)" 2
+run agent edit "$TALK" --old "Nobody overwrites anybody." --new "Nobody overwrites anybody, ever." -m "punchier ending"
+check "retry exit" "$CODE" 0
+check "retry version" "$(jget "$OUT" files 0 version)" 3
+done_scenario
+
+# --- Multi-line edit through stdin JSON ---------------------------------------
+
+scenario "multi-line edit via stdin JSON with quotes, backticks and \$"
+SCRIPT="$RUN/notes/shell.md"
+cat >"$WORK/shell.md" <<'EOF'
+# Shell notes
+
+Run `echo "$HOME"` to see it.
+Never 'quote' twice.
+End.
+EOF
+run agent write --create "$SCRIPT" <"$WORK/shell.md"
+check "create exit" "$CODE" 0
+run agent edit "$SCRIPT" <<'EOF'
+{"old": "Run `echo \"$HOME\"` to see it.\nNever 'quote' twice.\n",
+ "new": "Run `printf '%s\\n' \"$HOME\"` instead.\nUse $(pwd) and ${USER}, \"always\".\n"}
+EOF
+check "edit exit" "$CODE" 0
+check "edit version" "$(jget "$OUT" files 0 version)" 2
+cat >"$WORK/shell-expected.md" <<'EOF'
+# Shell notes
+
+Run `printf '%s\n' "$HOME"` instead.
+Use $(pwd) and ${USER}, "always".
+End.
+EOF
+read_raw agent "$SCRIPT"
+check "content after edit" "$(same_bytes "$WORK/raw.out" "$WORK/shell-expected.md")" same
+done_scenario
+
+# --- Regex with a wrong match count -------------------------------------------
+
+scenario "regex with --expect-matches mismatch exits 4 and writes nothing"
+run agent regex "$SCRIPT" --pattern '\$\w+' --replacement 'VAR' --expect-matches 5
+check "regex exit" "$CODE" 4
+check "status" "$(jget "$OUT" status)" match_count
+check "found" "$(jget "$OUT" found)" 1
+run agent read "$SCRIPT"
+check "version unchanged" "$(jget "$OUT" files 0 version)" 2
+run agent regex "$SCRIPT" --pattern '\$\{USER\}' --replacement '$${LOGNAME}' --expect-matches 1
+check "matching regex exit" "$CODE" 0
+check "matching regex version" "$(jget "$OUT" files 0 version)" 3
+done_scenario
+
+# --- A write with no known base version ---------------------------------------
+
+scenario "write without having read exits 4 with a hint"
+run agent write "$RUN/talks/unseen.md" <<<"hello"
+check "exit" "$CODE" 4
+check "status" "$(jget "$OUT" status)" invalid
+check_contains "hint" "$ERR" "read the file first (or use --create / --expect)"
+done_scenario
+
+# --- Permissions ---------------------------------------------------------------
+
+scenario "read-only token write exits 5; unknown token exits 5"
+run reader write --create "$RUN/talks/reader.md" <<<"nope"
+check "reader write exit" "$CODE" 5
+check "reader write status" "$(jget "$OUT" status)" forbidden
+run reader read "$TALK"
+check "reader read exit" "$CODE" 0
+run stranger read "$TALK"
+check "unknown token exit" "$CODE" 5
+check "unknown token status" "$(jget "$OUT" status)" forbidden
+done_scenario
+
+# --- UC2: a two-file commit relying on a stale read writes nothing ------------
+
+scenario "UC2 commit of two files with a stale read in the session exits 3; nothing changes"
+PRICES="$RUN/data/prices.json"
+CATALOG="$RUN/data/catalog.json"
+COFFEE="$RUN/data/coffee.md"
+run agent commit <<EOF
+{"ops": [
+  {"op": "write", "path": "$PRICES", "content": "{\"tea\": 3}", "expect": "absent"},
+  {"op": "write", "path": "$CATALOG", "content": "{\"tea\": \"Green tea\"}", "expect": "absent"}
+], "message": "add tea"}
+EOF
+check "setup commit exit" "$CODE" 0
+run agent read "$PRICES" "$CATALOG"
+check "agent read both" "$(jget "$OUT" files 1 version)" 1
+run human read "$CATALOG"
+run human write "$CATALOG" -m "fix description" <<<'{"tea": "Green tea, organic"}'
+check "human write exit" "$CODE" 0
+run agent commit <<EOF
+{"ops": [
+  {"op": "write", "path": "$PRICES", "content": "{\"tea\": 3, \"coffee\": 4}"},
+  {"op": "write", "path": "$COFFEE", "content": "Coffee, relying on the catalog.\n", "expect": "absent"}
+], "message": "add coffee"}
+EOF
+check "stale commit exit" "$CODE" 3
+check "conflict path" "$(jget "$OUT" path)" "$CATALOG"
+check "conflict expected" "$(jget "$OUT" expected)" 1
+check "conflict current_version" "$(jget "$OUT" current_version)" 2
+run agent read "$PRICES" "$COFFEE" "$CATALOG"
+check "prices unchanged" "$(jget "$OUT" files 0 version)" 1
+check "coffee not created" "$(jget "$OUT" files 1 status)" not_found
+done_scenario
+
+# --- A listed folder is a precondition -----------------------------------------
+
+scenario "list makes the folder a precondition; another session's new file breaks it"
+run agent list "$RUN/talks"
+check "list exit" "$CODE" 0
+check "list prefix" "$(jget "$OUT" prefix)" "$RUN/talks/"
+check "listed folder in read set" "$(jget "$(cat "$AGENT_SESSION")" read_set folders "$RUN/talks/" membership_seq)" "$(jget "$OUT" membership_seq)"
+run human write --create "$RUN/talks/human-talk.md" <<<"A human's talk."
+check "human create exit" "$CODE" 0
+run agent edit "$TALK" --old "Agents and humans" --new "Agents and people"
+check "edit after folder change exit" "$CODE" 3
+check "conflict scope" "$(jget "$OUT" scope)" folder
+check "conflict kind" "$(jget "$OUT" kind)" membership
+check "conflict change" "$(jget "$OUT" changes 0 path)" "$RUN/talks/human-talk.md"
+run agent list "$RUN/talks"
+run agent edit "$TALK" --old "Agents and humans" --new "Agents and people"
+check "edit after re-list exit" "$CODE" 0
+check "read set cleared" "$(jget "$(cat "$AGENT_SESSION")" read_set folders)" "{}"
+done_scenario
+
+# --- mv, rm, recreate and patch ----------------------------------------------------
+
+scenario "mv, rm, recreate after a tombstone, and patch"
+MOVED="$RUN/archive/draft.md"
+run agent mv "$DRAFT" "$MOVED"
+check "mv exit" "$CODE" 0
+check "source seen as absent" "$(jget "$(cat "$AGENT_SESSION")" seen "$DRAFT")" absent
+check "destination seen" "$(jget "$(cat "$AGENT_SESSION")" seen "$MOVED")" 1
+run agent rm "$MOVED"
+check "rm exit" "$CODE" 0
+check "deleted seen as absent" "$(jget "$(cat "$AGENT_SESSION")" seen "$MOVED")" absent
+run agent write "$MOVED" <<<"Back again."
+check "recreate exit" "$CODE" 0
+check "recreate continues versions" "$(jget "$OUT" files 0 version)" 3
+run agent read "$PRICES"
+run agent patch "$PRICES" <<'EOF'
+[{"op": "test", "path": "/tea", "value": 3}, {"op": "add", "path": "/coffee", "value": 4}]
+EOF
+check "patch exit" "$CODE" 0
+check "patch version" "$(jget "$OUT" files 0 version)" 2
+done_scenario
+
+if ((FAILED)); then
+  echo "Some scenarios FAILED."
+  exit 1
+fi
+echo "All scenarios passed."

@@ -1,0 +1,23 @@
+[package]
+name = "follia-client"
+version = "0.1.0"
+edition = "2021"
+description = "Native async Follia client: one pipelined WebSocket per namespace, typed read, list, batch and commit."
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+follia-core = { path = "../follia-core" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# rustls with the ring provider only, so the TLS stack needs no C toolchain
+# beyond what ring builds with (wss:// URLs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "net", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }

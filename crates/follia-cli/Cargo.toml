@@ -1,0 +1,22 @@
+[package]
+name = "follia-cli"
+version = "0.1.0"
+edition = "2021"
+description = "The `follia` command line: read, list and commit against a Follia namespace, with per-session version tracking."
+license = "UNLICENSED"
+publish = false
+
+[[bin]]
+name = "follia"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+follia-client = { path = "../follia-client" }
+follia-core = { path = "../follia-core" }
+fs4 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time"] }
+

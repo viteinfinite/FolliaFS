@@ -1,0 +1,54 @@
+//! `follia`: the Follia command line for shell agents, humans and scripts.
+
+mod cli;
+mod commands;
+mod config;
+mod exit;
+mod input;
+mod session;
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+use follia_client::ClientError;
+
+use crate::cli::Cli;
+use crate::config::Config;
+use crate::exit::{CliError, EXIT_OK};
+
+/// Longest a command may wait on the server. A commit that times out may
+/// still have landed; the session is not updated, so the agent reads again.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&error.to_json()).unwrap_or_default()
+            );
+            eprintln!("{}", error.hint());
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
+    let config = Config::from_cli(&cli)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::Io(format!("cannot start the runtime: {error}")))?;
+    runtime.block_on(async {
+        match tokio::time::timeout(COMMAND_TIMEOUT, commands::run(cli.command, &config)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(CliError::Client(ClientError::Transport(format!(
+                "no reply within {} s",
+                COMMAND_TIMEOUT.as_secs()
+            )))),
+        }
+    })
+}

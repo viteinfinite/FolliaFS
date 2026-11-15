@@ -47,3 +47,39 @@ AGENT_TOKEN=dev-agent-token HUMAN_TOKEN=dev-human-token node scripts/ws-demo.mjs
 It shows a human edit winning over a stale agent edit (the agent gets a conflict with a diff and the human's commit), then a two-file commit with a stale read precondition writing nothing. `FOLLIA_URL` (default `ws://localhost:8787`) and `FOLLIA_NS` (default `demo`) override the target. Each run writes under its own `demo-<timestamp>/` folder.
 
 `scripts/build-wasm.sh` compiles `crates/follia-wasm` and writes the wasm-bindgen output to `worker/src/wasm/pkg/` (generated, not committed). `wasm-opt` is not part of the build yet. After changing `wrangler.jsonc`, run `pnpm types` to regenerate `worker-configuration.d.ts`.
+
+## CLI
+
+`follia` reads, lists and commits against a namespace. It is built for shell agents (Claude Code, Codex) as much as for people: every command prints one JSON document on stdout, multi-line text goes on stdin, and a conflict exits with code 3 and a diff.
+
+```sh
+cargo install --path crates/follia-cli   # installs `follia`
+```
+
+| Variable | Flag | Meaning |
+| --- | --- | --- |
+| `FOLLIA_URL` | `--url` | Server, `ws://` or `wss://` (default `ws://localhost:8787`) |
+| `FOLLIA_TOKEN` | (none) | Token, required; read only from the environment, never printed |
+| `FOLLIA_NS` | `--ns` | Namespace, required |
+| `FOLLIA_SESSION` | `--session` | Session state file; give each agent session its own |
+
+Commands: `read <path>...` (`--raw` for one file: content on stdout, `{path, version, content_hash}` on stderr), `list [prefix]`, `write <path>` (content on stdin, byte for byte; `--create` to create), `edit <path>` (`--old`/`--new`, or `{"old", "new"}` on stdin), `regex <path>` (`--pattern`/`--replacement`/`--expect-matches`, or the same as JSON on stdin), `patch <path>` (JSON Patch on stdin), `mv <from> <to>` (`--overwrite`), `mv-dir <from> <to>`, `rm <path>`, and `commit` (`{"ops", "reads"?, "folders"?, "message"?}` on stdin). Write commands take `-m` for the message, `--expect <N|absent>` to override the base version, and `--no-read-set`.
+
+**Session file.** With `FOLLIA_SESSION` set, the CLI records the version of every file you `read` (`seen`) and every folder you `list`, and keeps them as the read set of your next commit. A write is based on the version you last saw: `--expect`, else `--create` (absent), else `seen`. The CLI never fetches a version on your behalf, so a write to a file you have not read exits 4. Each commit attaches the read set (`reads` for files, `folders` with `membership_seq`), so it fails if anything you relied on changed. A successful commit records the new versions and clears the read set; a failed one changes nothing, so you read again before retrying. Without `FOLLIA_SESSION`, writes need `--expect` or `--create`.
+
+**Exit codes.** 0 ok; 1 transport, protocol, internal or session-file error; 2 usage; 3 conflict; 4 rejected as written (`invalid`, `match_count`, `too_large`, `not_found`, or no known base version); 5 forbidden.
+
+An agent's session, with `pnpm dev` running:
+
+```sh
+export FOLLIA_TOKEN=dev-agent-token FOLLIA_NS=demo FOLLIA_SESSION=~/.follia/sessions/agent-1.json
+
+follia read talks/my-talk.md          # records v1 as seen
+follia edit talks/my-talk.md <<'EOF'
+{"old": "An abstract about files.\nAgents edit them.\n",
+ "new": "An abstract about `shared` files.\nAgents and \"humans\" edit them, $safely.\n"}
+EOF
+echo $?                               # 0, or 3 with a diff if someone changed the file since v1
+```
+
+On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder) against `pnpm dev`.
