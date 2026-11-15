@@ -8,9 +8,12 @@
 
 import { checkRequestEpoch } from "./epoch";
 import { batch } from "./ops/batch";
+import { blame } from "./ops/blame";
 import { commit } from "./ops/commit";
 import { list } from "./ops/list";
+import { log } from "./ops/log";
 import { read } from "./ops/read";
+import { revert } from "./ops/revert";
 import { type AuthenticatedCaller, type ErrorBody, invalid, isObject, OpError, tooLarge } from "./protocol";
 import type { NamespaceStore } from "./storage";
 
@@ -59,6 +62,12 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
       return batch(context.store, args);
     case "commit":
       return commit(context.storage, context.store, context.caller, args);
+    case "log":
+      return log(context.store, args);
+    case "blame":
+      return blame(context.store, args);
+    case "revert":
+      return revert(context.storage, context.store, context.caller, args);
     default:
       throw invalid(`unknown op ${JSON.stringify(op)}`);
   }

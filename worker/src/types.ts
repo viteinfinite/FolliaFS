@@ -139,3 +139,24 @@ export type FolliaError =
 
 /** The envelope returned by fallible WASM calls. */
 export type CoreResult<T> = { ok: T } | { err: FolliaError };
+
+/** A `revert` request as hashed for idempotency (follia-wasm `RevertPayload`). */
+export interface RevertPayload {
+  seq: number;
+  /** Null: every path the reverted commit changed. */
+  paths: string[] | null;
+  /** With the default message already applied. */
+  message: string;
+}
+
+/** One version of a file for blame (blame.rs `BlameVersion`). */
+export interface BlameVersion {
+  seq: number;
+  content: string;
+}
+
+/** One line of the newest version with the seq that introduced it (blame.rs `BlameLine`). */
+export interface BlameLine {
+  seq: number;
+  line: string;
+}

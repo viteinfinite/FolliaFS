@@ -27,6 +27,8 @@ export interface CommitRow {
   kind: Kind;
   message: string;
   created_at: number;
+  /** The seq this commit reverted; null unless it was made by `revert`. */
+  reverts_seq: number | null;
 }
 
 /** A commit that changed a path, with the version it produced. */
@@ -38,6 +40,40 @@ export interface PathCommit {
   created_at: number;
   version: number;
 }
+
+/** A commit as listed by the audit ops (`log`, `blame`). */
+export type CommitInfo = {
+  seq: number;
+  author: string;
+  kind: string;
+  message: string;
+  created_at: number;
+  /** The seq a revert commit undid; null for any other commit. */
+  reverts_seq: number | null;
+};
+
+/** A version of a path produced by one commit. */
+export interface CommitFile {
+  path: string;
+  version: number;
+  deleted: boolean;
+}
+
+/** One version of a path, newest first, as walked by `blame`. */
+export type HistoryVersion = {
+  version: number;
+  commit_seq: number;
+  /** Null for a tombstone. */
+  content_hash: string | null;
+  /** UTF-8 size of the content; null for a tombstone. */
+  size: number | null;
+};
+
+/**
+ * Which paths an audit query covers: all of them, one path, or the paths
+ * under a prefix.
+ */
+export type PathFilter = { type: "all" } | { type: "path"; path: string } | { type: "prefix"; prefix: string };
 
 /** A row under a folder that changed after a given seq. */
 export interface FolderChange {
@@ -84,6 +120,18 @@ function underPrefix(prefix: string): { condition: string; bindings: string[] } 
     return { condition: "path >= ?", bindings: [prefix] };
   }
   return { condition: "path >= ? AND path < ?", bindings: [prefix, bound] };
+}
+
+/** A `WHERE` condition on `path` for an audit filter, and its bindings. */
+function matchingPaths(filter: PathFilter): { condition: string; bindings: string[] } {
+  switch (filter.type) {
+    case "all":
+      return { condition: "1 = 1", bindings: [] };
+    case "path":
+      return { condition: "path = ?", bindings: [filter.path] };
+    case "prefix":
+      return underPrefix(filter.prefix);
+  }
 }
 
 function toFileRow(record: FileRecord): FileRow {
@@ -289,6 +337,81 @@ export class NamespaceStore {
       .toArray();
   }
 
+  /**
+   * Up to `limit` versions of a path at or below `version`, newest first,
+   * with the size of each live version's content.
+   */
+  versionsDownFrom(path: string, version: number, limit: number): HistoryVersion[] {
+    return this.sql
+      .exec<HistoryVersion>(
+        `SELECT file_versions.version AS version, commit_seq, content_hash, blobs.size AS size
+           FROM file_versions LEFT JOIN blobs ON blobs.hash = file_versions.content_hash
+          WHERE file_versions.path = ? AND file_versions.version <= ?
+          ORDER BY file_versions.version DESC LIMIT ?`,
+        path,
+        version,
+        limit,
+      )
+      .toArray();
+  }
+
+  // -- audit ------------------------------------------------------------------
+
+  /**
+   * The seqs of the newest `limit` commits in [fromSeq, beforeSeq) that
+   * changed a path matching `filter`, newest first.
+   */
+  commitSeqs(filter: PathFilter, fromSeq: number, beforeSeq: number, limit: number): number[] {
+    if (filter.type === "all") {
+      return this.sql
+        .exec<{ seq: number }>(
+          "SELECT seq FROM commits WHERE seq >= ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+          fromSeq,
+          beforeSeq,
+          limit,
+        )
+        .toArray()
+        .map((row) => row.seq);
+    }
+    const paths = matchingPaths(filter);
+    return this.sql
+      .exec<{ seq: number }>(
+        `SELECT DISTINCT commit_seq AS seq FROM file_versions
+          WHERE ${paths.condition} AND commit_seq >= ? AND commit_seq < ?
+          ORDER BY commit_seq DESC LIMIT ?`,
+        ...paths.bindings,
+        fromSeq,
+        beforeSeq,
+        limit,
+      )
+      .toArray()
+      .map((row) => row.seq);
+  }
+
+  /** The first `limit` files (in path order) that commit `seq` changed and that match `filter`. */
+  filesOfCommit(seq: number, filter: PathFilter, limit: number): CommitFile[] {
+    const paths = matchingPaths(filter);
+    return this.sql
+      .exec<{ path: string; version: number; deleted: number }>(
+        `SELECT path, version, content_hash IS NULL AS deleted FROM file_versions
+          WHERE commit_seq = ? AND ${paths.condition}
+          ORDER BY path LIMIT ?`,
+        seq,
+        ...paths.bindings,
+        limit,
+      )
+      .toArray()
+      .map((row) => ({ path: row.path, version: row.version, deleted: row.deleted !== 0 }));
+  }
+
+  /** The `commits` row of one seq, without its epoch. */
+  getCommit(seq: number): CommitInfo | undefined {
+    const rows = this.sql
+      .exec<CommitInfo>("SELECT seq, author, kind, message, created_at, reverts_seq FROM commits WHERE seq = ?", seq)
+      .toArray();
+    return rows.length === 0 ? undefined : rows[0];
+  }
+
   // -- commits and meta -----------------------------------------------------
 
   /** The seq of the latest commit, or 0 for an empty namespace. */
@@ -311,13 +434,14 @@ export class NamespaceStore {
 
   insertCommit(commit: CommitRow): void {
     this.sql.exec(
-      "INSERT INTO commits (seq, epoch, author, kind, message, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO commits (seq, epoch, author, kind, message, created_at, reverts_seq) VALUES (?, ?, ?, ?, ?, ?, ?)",
       commit.seq,
       commit.epoch,
       commit.author,
       commit.kind,
       commit.message,
       commit.created_at,
+      commit.reverts_seq,
     );
   }
 

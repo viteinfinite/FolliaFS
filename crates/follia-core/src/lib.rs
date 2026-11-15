@@ -1,10 +1,11 @@
 //! Follia's core: pure, I/O-free functions that hold all of Follia's
 //! correctness logic (paths, hashing, edits, regex, JSON Patch, diffs,
-//! preconditions and commit evaluation).
+//! preconditions, commit evaluation and blame attribution).
 //!
 //! Nothing in this crate touches a file system, clock, random source or
 //! network, so the same code runs natively and as WASM inside the writer.
 
+pub mod blame;
 pub mod blob;
 pub mod commit;
 pub mod diff;
@@ -17,6 +18,7 @@ pub mod path;
 pub mod preconditions;
 pub mod regex_edit;
 
+pub use blame::{blame_lines, BlameLine, BlameVersion};
 pub use blob::{decode_blob, encode_blob, EncodedBlob, COMPRESS_THRESHOLD};
 pub use commit::{
     evaluate_commit, ChangeKind, CommitInput, CommitPlan, FileChange, Limits, StateView,

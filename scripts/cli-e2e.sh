@@ -417,6 +417,72 @@ run agent read --since 2 "$LARGE"
 check "since current is not_modified" "$(jget "$OUT" files 0 status)" not_modified
 done_scenario
 
+# --- Audit and undo: log, blame, revert ------------------------------------------
+
+scenario "commit, follia log, follia blame, follia revert <seq> restores the content"
+AUDIT="$RUN/notes/audit.md"
+run agent write --create "$AUDIT" -m "audit v1" <<<"first line"
+check "create exit" "$CODE" 0
+run agent edit "$AUDIT" --old "first line" --new "second line" -m "audit v2"
+check "edit exit" "$CODE" 0
+EDIT_SEQ="$(jget "$OUT" seq)"
+run agent log "$AUDIT"
+check "log exit" "$CODE" 0
+check "log newest seq" "$(jget "$OUT" commits 0 seq)" "$EDIT_SEQ"
+check "log newest message" "$(jget "$OUT" commits 0 message)" "audit v2"
+check "log newest file version" "$(jget "$OUT" commits 0 files 0 version)" 2
+check "log older message" "$(jget "$OUT" commits 1 message)" "audit v1"
+check "log has two commits" "$(jget "$OUT" commits 2)" null
+run agent log --prefix "$RUN/notes" --limit 1
+check "log page exit" "$CODE" 0
+check "log page next_before_seq" "$(jget "$OUT" next_before_seq)" "$EDIT_SEQ"
+run agent blame --text "$AUDIT"
+check "blame exit" "$CODE" 0
+check_contains "blame text" "$OUT" "$EDIT_SEQ "
+check_contains "blame text line" "$OUT" "| second line"
+run agent revert "$EDIT_SEQ"
+check "revert exit" "$CODE" 0
+REVERT_SEQ="$(jget "$OUT" seq)"
+check "revert version" "$(jget "$OUT" files 0 version)" 3
+check "revert result reverts_seq" "$(jget "$OUT" reverts_seq)" "$EDIT_SEQ"
+check "session saw the revert" "$(jget "$(cat "$AGENT_SESSION")" seen "$AUDIT")" 3
+run agent read "$AUDIT"
+check "content restored" "$(jget "$OUT" files 0 content)" "first line"
+run agent log --limit 1
+check "revert commit kind" "$(jget "$OUT" commits 0 kind)" agent
+check "revert commit reverts_seq" "$(jget "$OUT" commits 0 reverts_seq)" "$EDIT_SEQ"
+check "revert commit message" "$(jget "$OUT" commits 0 message)" "Revert #$EDIT_SEQ"
+run agent revert 999999999
+check "unknown seq exit" "$CODE" 4
+check "unknown seq status" "$(jget "$OUT" status)" not_found
+done_scenario
+
+scenario "revert over a newer change exits 3 with a diff; a retried revert replays"
+run human read "$AUDIT"
+run human edit "$AUDIT" --old "first line" --new "human line" -m "human rewrite"
+check "human edit exit" "$CODE" 0
+HUMAN_SEQ="$(jget "$OUT" seq)"
+run agent revert "$REVERT_SEQ"
+check "stale revert exit" "$CODE" 3
+check "conflict status" "$(jget "$OUT" status)" conflict
+check "conflict expected" "$(jget "$OUT" expected)" 3
+check "conflict current_version" "$(jget "$OUT" current_version)" 4
+check_contains "conflict diff" "$(jget "$OUT" diff)" "+human line"
+check_contains "conflict commits" "$(jget "$OUT" commits 0 message)" "human rewrite"
+REVERT_KEY="$RUN-revert"
+run script revert "$HUMAN_SEQ" --idempotency-key "$REVERT_KEY"
+check "keyed revert exit" "$CODE" 0
+KEYED_SEQ="$(jget "$OUT" seq)"
+run script revert "$HUMAN_SEQ" --idempotency-key "$REVERT_KEY"
+check "same key and payload replays" "$(jget "$OUT" replayed)" true
+check "replayed seq" "$(jget "$OUT" seq)" "$KEYED_SEQ"
+run script revert "$KEYED_SEQ" --idempotency-key "$REVERT_KEY"
+check "same key, other seq exit" "$CODE" 4
+check "same key, other seq detail" "$(jget "$OUT" details 0)" idempotency_key_reused
+run agent read "$AUDIT"
+check "content after the keyed revert" "$(jget "$OUT" files 0 content)" "first line"
+done_scenario
+
 # --- Epochs: a restore resets every session -------------------------------------
 
 scenario "bump-epoch is admin only; afterwards the CLI exits 3 with epoch_changed and resets the session"

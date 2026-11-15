@@ -1,8 +1,9 @@
-//! `follia commit`, and sending every write command's commit.
+//! `follia commit`, and sending every write command's commit (and
+//! `follia revert`'s, which creates a commit the same way).
 
 use std::time::Duration;
 
-use follia_client::{ClientError, CommitRequest, CommitResult, ErrorStatus};
+use follia_client::{Client, ClientError, CommitRequest, CommitResult, ErrorStatus, RevertRequest};
 use follia_core::{FolderPrecondition, Op, ReadPrecondition};
 
 use super::{connect, print_json};
@@ -65,7 +66,20 @@ pub async fn send(
         session.state.attach_read_set(&mut request);
     }
 
-    let result = match send_with_retry(config, session, &request).await {
+    let outcome = send_with_retry(config, session, CommitCall::Commit(&request)).await;
+    record_outcome(session, outcome, planned.attach_read_set)
+}
+
+/// Records a commit's outcome in the session and prints the result: a
+/// successful commit records the new versions (and clears the read set
+/// when it was attached); a conflict clears the read set; any other error
+/// leaves the session as it was.
+pub fn record_outcome(
+    session: &mut Session,
+    outcome: Result<CommitResult, CliError>,
+    read_set_attached: bool,
+) -> Result<(), CliError> {
+    let result = match outcome {
         Ok(result) => result,
         Err(error) => {
             if error.server_status() == Some(&ErrorStatus::Conflict) {
@@ -75,39 +89,51 @@ pub async fn send(
             return Err(error);
         }
     };
-    session
-        .state
-        .record_commit(&result, planned.attach_read_set);
+    session.state.record_commit(&result, read_set_attached);
     session.save()?;
     print_json(&result)
+}
+
+/// A request that creates a commit: a `commit`, or a `revert` (which the
+/// server turns into one). Both are retried and recorded the same way.
+#[derive(Clone, Copy)]
+pub enum CommitCall<'a> {
+    Commit(&'a CommitRequest),
+    Revert(&'a RevertRequest),
+}
+
+impl CommitCall<'_> {
+    async fn send(self, client: &Client) -> Result<CommitResult, ClientError> {
+        match self {
+            CommitCall::Commit(request) => client.commit(request).await,
+            CommitCall::Revert(request) => client.revert(request).await,
+        }
+    }
 }
 
 /// Sends a commit. When the connection drops or no reply comes in time, the
 /// commit may or may not have landed, so it reconnects once and resends it
 /// with the same idempotency key: the server then either commits it or
 /// replays the first result (`"replayed": true`), never both.
-async fn send_with_retry(
+pub async fn send_with_retry(
     config: &Config,
     session: &mut Session,
-    request: &CommitRequest,
+    call: CommitCall<'_>,
 ) -> Result<CommitResult, CliError> {
     let client = connect(config, session).await?;
-    match attempt(client, request).await {
+    match attempt(client, call).await {
         Err(ClientError::Transport(reason)) => {
             eprintln!("follia: {reason}; resending the commit with the same idempotency key");
             let client = connect(config, session).await?;
-            Ok(attempt(client, request).await?)
+            Ok(attempt(client, call).await?)
         }
         outcome => Ok(outcome?),
     }
 }
 
 /// One commit on one connection, then closes it.
-async fn attempt(
-    client: follia_client::Client,
-    request: &CommitRequest,
-) -> Result<CommitResult, ClientError> {
-    let outcome = match tokio::time::timeout(ATTEMPT_TIMEOUT, client.commit(request)).await {
+async fn attempt(client: Client, call: CommitCall<'_>) -> Result<CommitResult, ClientError> {
+    let outcome = match tokio::time::timeout(ATTEMPT_TIMEOUT, call.send(&client)).await {
         Ok(outcome) => outcome,
         Err(_) => Err(ClientError::Transport(format!(
             "no reply to the commit within {} s",
@@ -175,7 +201,7 @@ mod tests {
         };
         let request = CommitRequest::new(vec![op], "m");
 
-        let result = send_with_retry(&config, &mut session, &request)
+        let result = send_with_retry(&config, &mut session, CommitCall::Commit(&request))
             .await
             .unwrap();
         assert!(result.replayed);

@@ -8,6 +8,7 @@
 import wasmModule from "./wasm/pkg/follia_wasm_bg.wasm";
 import {
   __wbg_reset_state,
+  blame_lines,
   commit_payload_hash,
   content_hash,
   core_version,
@@ -17,14 +18,18 @@ import {
   initSync,
   normalize_path,
   normalize_prefix,
+  revert_payload_hash,
   unified_diff,
 } from "./wasm/pkg/follia_wasm.js";
 import type {
+  BlameLine,
+  BlameVersion,
   Caller,
   CommitInput,
   CommitPlan,
   CoreResult,
   Limits,
+  RevertPayload,
   StateView,
   UncheckedCommitInput,
 } from "./types";
@@ -138,4 +143,20 @@ export function unifiedDiff(
   newLabel: string,
 ): string {
   return callCore(() => unified_diff(oldText, newText, oldLabel, newLabel));
+}
+
+/**
+ * The payload hash of a `revert` request for idempotency: SHA-256 of its
+ * seq, paths (as a set) and message, never equal to a commit's hash.
+ */
+export function revertPayloadHash(payload: RevertPayload): CoreResult<string> {
+  return parseResult(callCore(() => revert_payload_hash(JSON.stringify(payload))));
+}
+
+/**
+ * Attributes each line of the newest of `versions` (oldest first) to the seq
+ * of the version that introduced it (crates/follia-core/src/blame.rs).
+ */
+export function blameLines(versions: BlameVersion[]): CoreResult<BlameLine[]> {
+  return parseResult(callCore(() => blame_lines(JSON.stringify(versions))));
 }

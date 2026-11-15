@@ -1,5 +1,6 @@
 // `commit { ops, reads?, folders?, message?, idempotency_key }`: the core
-// primitive (spec "Concurrency and correctness").
+// primitive (spec "Concurrency and correctness"). `revert` (ops/revert.ts)
+// goes through the same `runCommit`.
 //
 // Everything after the access check and the payload hash runs inside one
 // `transactionSync` callback, synchronously: look up the idempotency key,
@@ -36,6 +37,8 @@ export interface CommitResult {
   seq: number;
   epoch: number;
   files: CommittedFile[];
+  /** Present on a revert commit: the seq it undid. */
+  reverts_seq?: number;
   /** Present on a retry: this is the stored result of the original commit. */
   replayed?: true;
 }
@@ -46,31 +49,72 @@ export function commit(
   caller: AuthenticatedCaller,
   args: Record<string, unknown>,
 ): CommitResult {
-  if (caller.access !== "write") {
-    throw forbidden(`${caller.identity} has read-only access to this namespace`);
-  }
+  requireWriteAccess(caller);
   const input = parseCommitArgs(args);
   const key = parseIdempotencyKey(args.idempotency_key);
   const payloadHash = commitPayloadHash(input);
   if ("err" in payloadHash) {
     throw new OpError(payloadHash.err);
   }
+  return runCommit(storage, store, caller, {
+    key,
+    payloadHash: payloadHash.ok,
+    revertsSeq: null,
+    build: () => input,
+  });
+}
+
+/** Refuses callers with read-only access. */
+export function requireWriteAccess(caller: AuthenticatedCaller): void {
+  if (caller.access !== "write") {
+    throw forbidden(`${caller.identity} has read-only access to this namespace`);
+  }
+}
+
+/**
+ * A commit ready to run. `revert` builds its ops from history, so the input
+ * is built inside the transaction, after the idempotency lookup: a retry
+ * replays the stored result even though the history it was built from has
+ * moved on.
+ */
+export interface CommitJob {
+  key: string;
+  /** Hash of the request, compared with the stored one on a retry. */
+  payloadHash: string;
+  /** Recorded in `commits.reverts_seq`: the seq a revert undoes, null for a plain commit. */
+  revertsSeq: number | null;
+  /** Builds the commit; may throw an OpError, which aborts the transaction. */
+  build: () => UncheckedCommitInput;
+}
+
+/**
+ * The one commit path, shared by `commit` and `revert`: idempotency lookup,
+ * state load, evaluation by follia-core (preconditions, permissions, limits,
+ * path collisions), then the write and the stored result.
+ */
+export function runCommit(
+  storage: DurableObjectStorage,
+  store: NamespaceStore,
+  caller: AuthenticatedCaller,
+  job: CommitJob,
+): CommitResult {
   const coreCaller: Caller = { identity: caller.identity, kind: caller.kind, admin: caller.admin };
 
   return storage.transactionSync((): CommitResult => {
     const now = Date.now();
-    const scope: IdempotencyScope = { epoch: store.epoch(), identity: caller.identity, key };
+    const scope: IdempotencyScope = { epoch: store.epoch(), identity: caller.identity, key: job.key };
 
     // A retry: replay the stored result, or refuse a different payload.
     const stored = findStoredCommit(storage.sql, scope, now);
     if (stored !== undefined) {
-      if (stored.payload_hash !== payloadHash.ok) {
+      if (stored.payload_hash !== job.payloadHash) {
         throw keyReused();
       }
       const original: CommitResult = JSON.parse(stored.result);
       return { ...original, replayed: true };
     }
 
+    const input = job.build();
     const state = loadCommitState(store, input);
     const evaluated = evaluateCommit(input, state, coreCaller);
     if ("err" in evaluated) {
@@ -78,8 +122,8 @@ export function commit(
       // Failed commits are not stored: a retry is evaluated again.
       throw new OpError(enrichError(store, evaluated.err));
     }
-    const result = applyPlan(store, caller, input.message, state, evaluated.ok);
-    storeCommit(storage.sql, scope, payloadHash.ok, result, now);
+    const result = applyPlan(store, caller, job.revertsSeq, input.message, state, evaluated.ok);
+    storeCommit(storage.sql, scope, job.payloadHash, result, now);
     return result;
   });
 }
@@ -116,6 +160,7 @@ function parseCommitArgs(args: Record<string, unknown>): UncheckedCommitInput {
 function applyPlan(
   store: NamespaceStore,
   caller: AuthenticatedCaller,
+  revertsSeq: number | null,
   message: string,
   state: StateView,
   plan: CommitPlan,
@@ -129,9 +174,14 @@ function applyPlan(
     kind: caller.kind,
     message,
     created_at: Date.now(),
+    reverts_seq: revertsSeq,
   });
   const files = plan.changes.map((change) => applyChange(store, state, seq, change));
-  return { seq, epoch, files };
+  const result: CommitResult = { seq, epoch, files };
+  if (revertsSeq !== null) {
+    result.reverts_seq = revertsSeq;
+  }
+  return result;
 }
 
 function applyChange(store: NamespaceStore, state: StateView, seq: number, change: FileChange): CommittedFile {

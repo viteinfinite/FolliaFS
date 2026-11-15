@@ -562,6 +562,7 @@ mod tests {
             seq: 4,
             epoch: 1,
             files: vec![committed("a.md", 2, false), committed("old.md", 6, true)],
+            reverts_seq: None,
             replayed: false,
         };
         state.record_commit(&result, true);
@@ -579,6 +580,7 @@ mod tests {
             seq: 2,
             epoch: 1,
             files: vec![committed("b.md", 1, false)],
+            reverts_seq: None,
             replayed: false,
         };
         state.record_commit(&result, false);

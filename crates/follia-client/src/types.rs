@@ -206,6 +206,9 @@ pub struct CommitResult {
     pub seq: u64,
     pub epoch: u64,
     pub files: Vec<CommittedFile>,
+    /// Present on a revert: the seq of the commit it undid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverts_seq: Option<u64>,
     /// True when this is the stored result of an earlier commit with the
     /// same idempotency key: nothing was committed this time.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -223,6 +226,127 @@ pub struct CommittedFile {
     pub deleted: bool,
     /// None for a tombstone.
     pub content_hash: Option<String>,
+}
+
+/// A `log` request: the audit log, newest first. `path` and `prefix` are
+/// exclusive; without either, every commit is listed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LogRequest {
+    /// Only commits that changed this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Only commits that changed a path under this prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Only commits with a lower seq (paging: the previous page's `next_before_seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
+    /// At most this many commits (server default 50, at most 500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// The result of `log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogResult {
+    /// Newest first.
+    pub commits: Vec<LogCommit>,
+    /// The `before_seq` of the next page; None on the last page.
+    pub next_before_seq: Option<u64>,
+    /// Commits below this seq are not listed: their history may be gone.
+    pub history_floor_seq: u64,
+    pub head_seq: u64,
+    pub epoch: u64,
+    /// The normalized filter, when one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+/// One commit of the log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCommit {
+    pub seq: u64,
+    pub author: String,
+    /// The author's kind: `agent`, `human` or `system`.
+    pub kind: String,
+    pub message: String,
+    /// Milliseconds since the Unix epoch.
+    pub created_at: u64,
+    /// The seq this commit reverted; None unless it was made by `revert`.
+    pub reverts_seq: Option<u64>,
+    /// The files it changed (those matching the filter), in path order.
+    pub files: Vec<LogFile>,
+    /// True when more files matched than are listed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub files_truncated: bool,
+}
+
+/// A version of a file produced by a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFile {
+    pub path: String,
+    pub version: u64,
+    pub deleted: bool,
+}
+
+/// A `blame` request: the live file, or the file as of `at_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_seq: Option<u64>,
+}
+
+/// The result of `blame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameResult {
+    pub path: String,
+    pub version: u64,
+    pub at_seq: u64,
+    pub lines: Vec<BlamedLine>,
+    /// True when history was cut short: lines older than the oldest walked
+    /// version are attributed to it.
+    pub truncated: bool,
+    pub history_floor_seq: u64,
+    pub epoch: u64,
+}
+
+/// One line of a blame, with the commit that introduced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlamedLine {
+    pub seq: u64,
+    /// None only when that commit's row is no longer kept.
+    pub author: Option<String>,
+    pub created_at: Option<u64>,
+    /// The line without its line ending.
+    pub line: String,
+}
+
+/// A `revert` request: a new commit undoing commit `seq` (all its paths, or
+/// only `paths`). Like a commit, it carries its own idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RevertRequest {
+    pub seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// None: the server's default, `Revert #<seq>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub idempotency_key: String,
+}
+
+impl RevertRequest {
+    /// A revert of every path commit `seq` changed, with a fresh idempotency key.
+    pub fn new(seq: u64) -> RevertRequest {
+        RevertRequest {
+            seq,
+            paths: None,
+            message: None,
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +433,7 @@ mod tests {
         let fresh: CommitResult =
             serde_json::from_value(json!({"seq": 3, "epoch": 1, "files": []})).unwrap();
         assert!(!fresh.replayed);
+        assert_eq!(fresh.reverts_seq, None);
         assert_eq!(
             serde_json::to_value(&fresh).unwrap(),
             json!({"seq": 3, "epoch": 1, "files": []})
@@ -334,6 +459,52 @@ mod tests {
         assert_eq!(
             serde_json::to_value(request).unwrap(),
             json!({"op": "list", "prefix": "a/"})
+        );
+    }
+
+    #[test]
+    fn log_request_serializes_only_given_fields() {
+        let request = LogRequest {
+            prefix: Some("talks".into()),
+            limit: Some(10),
+            ..LogRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"prefix": "talks", "limit": 10})
+        );
+    }
+
+    #[test]
+    fn log_result_parses() {
+        let result: LogResult = serde_json::from_value(json!({
+            "commits": [{"seq": 3, "author": "a", "kind": "agent", "message": "Revert #2",
+                "created_at": 1700000000000u64, "reverts_seq": 2, "files": [{"path": "a.md", "version": 3, "deleted": false}]}],
+            "next_before_seq": null, "history_floor_seq": 0, "head_seq": 3, "epoch": 1, "path": "a.md"
+        }))
+        .unwrap();
+        assert_eq!(result.commits[0].files[0].version, 3);
+        assert_eq!(result.commits[0].reverts_seq, Some(2));
+        assert!(!result.commits[0].files_truncated);
+        assert_eq!(result.next_before_seq, None);
+        assert_eq!(result.path.as_deref(), Some("a.md"));
+    }
+
+    #[test]
+    fn revert_request_serializes() {
+        let mut request = RevertRequest::new(4);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"seq": 4, "idempotency_key": request.idempotency_key})
+        );
+        request.paths = Some(vec!["a.md".into()]);
+        request.message = Some("undo".into());
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["paths"], json!(["a.md"]));
+        assert_eq!(value["message"], "undo");
+        assert_ne!(
+            RevertRequest::new(4).idempotency_key,
+            request.idempotency_key
         );
     }
 }

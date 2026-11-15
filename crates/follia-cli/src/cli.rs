@@ -11,8 +11,8 @@ use crate::exit::EXIT_CODES_HELP;
 #[command(
     name = "follia",
     version,
-    about = "Read, list and commit files in a Follia namespace.",
-    long_about = "Read, list and commit files in a Follia namespace.\n\n\
+    about = "Read, list, commit and audit files in a Follia namespace.",
+    long_about = "Read, list, commit and audit files in a Follia namespace.\n\n\
         Set FOLLIA_TOKEN and FOLLIA_NS (and FOLLIA_URL, default ws://localhost:8787). \
         With FOLLIA_SESSION set to a file path, the CLI records the version of every file \
         you read and every folder you list, uses them as the base of your writes, and \
@@ -64,6 +64,13 @@ pub enum Command {
     Rm(RmArgs),
     /// Commit several operations at once: {"ops", "reads"?, "folders"?, "message"?} on stdin.
     Commit(CommitArgs),
+    /// List commits newest first, each with the files it changed.
+    Log(LogArgs),
+    /// Show each line of a file with the commit that introduced it.
+    Blame(BlameArgs),
+    /// Undo a commit with a new commit; fails with a conflict if a path
+    /// changed after it.
+    Revert(RevertArgs),
 }
 
 /// Flags shared by the single-path write commands.
@@ -230,6 +237,57 @@ pub struct CommitArgs {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// Only commits that changed this file.
+    #[arg(conflicts_with = "prefix")]
+    pub path: Option<String>,
+
+    /// Only commits that changed a file under this prefix.
+    #[arg(long, value_name = "P")]
+    pub prefix: Option<String>,
+
+    /// Only commits before seq N (to page: the previous `next_before_seq`).
+    #[arg(long = "before", value_name = "N")]
+    pub before_seq: Option<u64>,
+
+    /// At most N commits (default 50, at most 500).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct BlameArgs {
+    pub path: String,
+
+    /// Blame the file as of commit N.
+    #[arg(long, value_name = "N")]
+    pub at_seq: Option<u64>,
+
+    /// Print `seq author | line` per line instead of JSON.
+    #[arg(long)]
+    pub text: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RevertArgs {
+    /// The seq of the commit to undo (see `follia log`).
+    pub seq: u64,
+
+    /// Only undo the changes to this path (repeatable).
+    #[arg(long = "path", value_name = "P")]
+    pub paths: Vec<String>,
+
+    /// Commit message (default: "Revert #SEQ").
+    #[arg(short = 'm', long)]
+    pub message: Option<String>,
+
+    /// Idempotency key (default: a fresh random one); rerunning the same
+    /// revert with the same key replays the first result.
+    #[arg(long, value_name = "K")]
+    pub idempotency_key: Option<String>,
+}
+
 /// `--expect`: a version number or `absent`.
 fn parse_expect(value: &str) -> Result<Expect, String> {
     if value == "absent" {
@@ -279,6 +337,24 @@ mod tests {
                 Cli::try_parse_from(["follia", "read", "a.md", "--at-seq", "3", flag[0], flag[1]]);
             assert!(parsed.is_err(), "{flag:?}");
         }
+    }
+
+    #[test]
+    fn log_path_conflicts_with_prefix() {
+        assert!(Cli::try_parse_from(["follia", "log", "a.md", "--before", "9"]).is_ok());
+        assert!(Cli::try_parse_from(["follia", "log", "a.md", "--prefix", "talks"]).is_err());
+    }
+
+    #[test]
+    fn revert_takes_repeated_paths() {
+        let parsed =
+            Cli::try_parse_from(["follia", "revert", "7", "--path", "a.md", "--path", "b.md"])
+                .unwrap();
+        let Command::Revert(args) = parsed.command else {
+            panic!("expected revert");
+        };
+        assert_eq!(args.seq, 7);
+        assert_eq!(args.paths, ["a.md", "b.md"]);
     }
 
     #[test]

@@ -11,10 +11,11 @@
 // snapshot, which never falls back to current content. The epoch check for
 // snapshots is done before the request gets here (src/epoch.ts).
 
-import { normalizePath, unifiedDiff } from "../core";
+import { unifiedDiff } from "../core";
 import { snapshotExpired } from "../epoch";
-import { invalid, isObject, OpError } from "../protocol";
+import { invalid, isObject } from "../protocol";
 import type { NamespaceStore } from "../storage";
+import { normalizedPath, parseAtSeq } from "./args";
 
 /** Most paths one `read` may ask for. */
 export const MAX_READ_PATHS = 100;
@@ -115,14 +116,6 @@ function readAtSeq(store: NamespaceStore, path: string, atSeq: number): ReadFile
   return { path, version: row.version, content_hash: row.content_hash, content: store.content(row.content_hash) };
 }
 
-function parseAtSeq(store: NamespaceStore, raw: unknown): number {
-  const head = store.headSeq();
-  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0 || raw > head) {
-    throw invalid(`\`at_seq\` must be an integer from 0 to the head seq (${head})`);
-  }
-  return raw;
-}
-
 /** Checks and normalizes the requested paths; any invalid item fails the whole request. */
 function parsePaths(raw: unknown): PathRequest[] {
   if (!Array.isArray(raw)) {
@@ -136,12 +129,12 @@ function parsePaths(raw: unknown): PathRequest[] {
 
 function parsePathRequest(item: unknown): PathRequest {
   if (typeof item === "string") {
-    return { path: normalized(item) };
+    return { path: normalizedPath(item) };
   }
   if (!isObject(item) || typeof item.path !== "string") {
     throw invalid("each item of `paths` is a path or {path, if_hash?, since_version?}");
   }
-  const request: PathRequest = { path: normalized(item.path) };
+  const request: PathRequest = { path: normalizedPath(item.path) };
   if (item.if_hash !== undefined) {
     if (typeof item.if_hash !== "string") {
       throw invalid("`if_hash` must be a string");
@@ -156,14 +149,6 @@ function parsePathRequest(item: unknown): PathRequest {
     request.since_version = since;
   }
   return request;
-}
-
-function normalized(path: string): string {
-  const result = normalizePath(path);
-  if ("err" in result) {
-    throw new OpError(result.err);
-  }
-  return result.ok;
 }
 
 const encoder = new TextEncoder();

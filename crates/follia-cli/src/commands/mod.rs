@@ -2,9 +2,12 @@
 //! its request locally (so a write with no known base version fails before
 //! any connection), talks to the server, then records what it saw.
 
+mod blame;
 mod commit;
 mod list;
+mod log;
 mod read;
+mod revert;
 mod write;
 
 use follia_client::{Client, ClientError, ServerError};
@@ -35,6 +38,9 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
     let planned = match command {
         Command::Read(args) => return read::run(config, session, args).await,
         Command::List(args) => return list::run(config, session, args).await,
+        Command::Log(args) => return log::run(config, session, args).await,
+        Command::Blame(args) => return blame::run(config, session, args).await,
+        Command::Revert(args) => return revert::run(config, session, args).await,
         Command::Write(args) => write::write(args, &session.state)?,
         Command::Edit(args) => write::edit(args, &session.state)?,
         Command::Regex(args) => write::regex(args, &session.state)?,

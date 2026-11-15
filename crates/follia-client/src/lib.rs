@@ -15,6 +15,8 @@ mod types;
 pub use client::{Client, Hello};
 pub use error::{ClientError, ErrorStatus, ServerError};
 pub use types::{
-    BatchItem, BatchOutput, BatchRequest, BatchResult, CommitRequest, CommitResult, CommittedFile,
-    ListEntry, ListResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest, ReadResult,
+    BatchItem, BatchOutput, BatchRequest, BatchResult, BlameRequest, BlameResult, BlamedLine,
+    CommitRequest, CommitResult, CommittedFile, ListEntry, ListResult, LogCommit, LogFile,
+    LogRequest, LogResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest, ReadResult,
+    RevertRequest,
 };

@@ -9,23 +9,28 @@ const EPOCH_NAMESPACES = Array.from({ length: 12 }, (_, index) => `epoch-${index
 // so root files (`index.html`, `404.html`) never collide.
 const SITE_NAMESPACES = Array.from({ length: 12 }, (_, index) => `site-${index + 1}`);
 
+// Namespaces of test/audit.test.ts: `log` lists whole namespaces, so each
+// audit test that depends on the full commit list gets its own.
+const AUDIT_NAMESPACES = Array.from({ length: 12 }, (_, index) => `audit-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,
-// `epoch-*` for epoch changes, `site-*` for web serving.
+// `epoch-*` for epoch changes, `site-*` for web serving, `audit-*` for the
+// audit ops.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
     kind: "agent",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...SITE_NAMESPACES, ...AUDIT_NAMESPACES],
   },
   "test-human-token": {
     identity: "test-human",
     kind: "human",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES, ...AUDIT_NAMESPACES],
   },
   "test-reader-token": {
     identity: "test-reader",

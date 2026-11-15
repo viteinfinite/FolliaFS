@@ -22,7 +22,7 @@ Exit codes:
   3  conflict: something changed since this session read it; read again and retry.
      Also epoch_changed: the namespace was restored; the session was reset, read again
   4  rejected as written: invalid, match_count, too_large, not_found,
-     snapshot_expired (--at-seq below the history kept),
+     snapshot_expired (--at-seq or a revert below the history kept),
      or no known version to base a write on (read the file first)
   5  forbidden: the token cannot do this
 
@@ -163,7 +163,8 @@ fn server_hint(status: &ErrorStatus, body: &Value) -> String {
             "follia: epoch_changed: namespace was restored; read again (this session's versions were reset)".to_string()
         }
         ErrorStatus::SnapshotExpired => {
-            "follia: snapshot_expired: that commit is no longer in history; read without --at-seq".to_string()
+            let message = body.get("message").and_then(Value::as_str).unwrap_or("");
+            format!("follia: snapshot_expired: {message}; that history is no longer kept")
         }
         _ => {
             let message = body.get("message").and_then(Value::as_str).unwrap_or("");

@@ -66,6 +66,13 @@ export interface SnapshotExpired {
   history_floor_seq: number;
 }
 
+/** An audit op named a commit seq that does not exist (yet). */
+export interface CommitNotFound {
+  status: "not_found";
+  message: string;
+  seq: number;
+}
+
 /** The `error` of a response: a core error, possibly enriched, or a protocol-level error. */
 export type ErrorBody =
   | FolliaError
@@ -73,6 +80,7 @@ export type ErrorBody =
   | EnrichedFolderConflict
   | EpochChanged
   | SnapshotExpired
+  | CommitNotFound
   | InternalError;
 
 /**

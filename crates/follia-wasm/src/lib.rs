@@ -5,8 +5,9 @@
 //! `{"ok": <value>}` or `{"err": <FolliaError>}`. A malformed JSON argument
 //! becomes an `invalid` error; nothing here panics on bad input.
 
-use follia_core::{Caller, CommitInput, FolliaError, Limits, StateView};
+use follia_core::{BlameVersion, Caller, CommitInput, FolliaError, Limits, StateView};
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::{wasm_bindgen, JsError};
@@ -177,6 +178,54 @@ fn sort_keys(value: Value) -> Value {
     }
 }
 
+/// A `revert` request as it is hashed for idempotency: the commit to revert,
+/// the paths to limit it to (none: every path the commit changed) and the
+/// message, with its default already applied by the caller.
+#[derive(Deserialize)]
+struct RevertPayload {
+    seq: u64,
+    paths: Option<Vec<String>>,
+    message: String,
+}
+
+/// The payload hash of a `revert` request, for idempotency (contract point
+/// 10). Returns `{"ok": "<hex>"}` or `{"err": <FolliaError>}`.
+///
+/// The ops of a revert are built on the server from history, so the hash
+/// covers the request instead: `paths` is a set, so it is sorted and
+/// deduplicated. The canonical JSON is wrapped in a `revert` key, so a revert
+/// and a commit never share a hash and one cannot replay the other's result.
+#[wasm_bindgen]
+pub fn revert_payload_hash(request_json: &str) -> String {
+    Envelope::from_result(revert_payload_hash_json(request_json)).to_json()
+}
+
+fn revert_payload_hash_json(request_json: &str) -> Result<String, FolliaError> {
+    let request: RevertPayload = parse_arg("request", request_json)?;
+    let paths = request.paths.map(|mut paths| {
+        paths.sort();
+        paths.dedup();
+        paths
+    });
+    let canonical = serde_json::json!({
+        "revert": { "message": request.message, "paths": paths, "seq": request.seq }
+    });
+    Ok(follia_core::content_hash(&sort_keys(canonical).to_string()))
+}
+
+/// Attributes each line of the newest of `versions_json` (an array of
+/// `{"seq", "content"}`, oldest first) to the seq that introduced it.
+/// Returns `{"ok": [{"seq", "line"}, ...]}` or `{"err": <FolliaError>}`.
+#[wasm_bindgen]
+pub fn blame_lines(versions_json: &str) -> String {
+    Envelope::from_result(blame_lines_json(versions_json)).to_json()
+}
+
+fn blame_lines_json(versions_json: &str) -> Result<Vec<follia_core::BlameLine>, FolliaError> {
+    let versions: Vec<BlameVersion> = parse_arg("versions", versions_json)?;
+    Ok(follia_core::blame_lines(&versions))
+}
+
 /// Unified diff from `old` to `new` with three lines of context; empty when equal.
 #[wasm_bindgen]
 pub fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &str) -> String {
@@ -304,6 +353,44 @@ mod tests {
             payload_hash(r#"{"ops":[{"op":"nope"}]}"#)["err"]["status"],
             "invalid"
         );
+    }
+
+    fn revert_hash(request: &str) -> Value {
+        parse(&revert_payload_hash(request))
+    }
+
+    #[test]
+    fn revert_hash_treats_paths_as_a_set() {
+        let hash = revert_hash(r#"{"seq":4,"paths":["b.md","a.md","a.md"],"message":"m"}"#);
+        assert_eq!(hash["ok"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            hash,
+            revert_hash(r#"{"message":"m","paths":["a.md","b.md"],"seq":4}"#)
+        );
+    }
+
+    #[test]
+    fn revert_hash_covers_seq_paths_and_message() {
+        let base = r#"{"seq":4,"paths":null,"message":"m"}"#;
+        let variants = [
+            r#"{"seq":5,"paths":null,"message":"m"}"#,
+            r#"{"seq":4,"paths":["a.md"],"message":"m"}"#,
+            r#"{"seq":4,"paths":null,"message":"other"}"#,
+        ];
+        for variant in variants {
+            assert_ne!(revert_hash(base), revert_hash(variant), "{variant}");
+        }
+        assert_eq!(revert_hash("{")["err"]["status"], "invalid");
+    }
+
+    #[test]
+    fn blame_lines_envelopes() {
+        let versions = r#"[{"seq":1,"content":"a\nb\n"},{"seq":2,"content":"a\nc\n"}]"#;
+        assert_eq!(
+            parse(&blame_lines(versions)),
+            json!({"ok": [{"seq": 1, "line": "a"}, {"seq": 2, "line": "c"}]})
+        );
+        assert_eq!(parse(&blame_lines("{"))["err"]["status"], "invalid");
     }
 
     #[test]

@@ -27,7 +27,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::{ClientError, ErrorStatus, ServerError};
 use crate::types::{
-    BatchRequest, BatchResult, CommitRequest, CommitResult, ListResult, ReadRequest, ReadResult,
+    BatchRequest, BatchResult, BlameRequest, BlameResult, CommitRequest, CommitResult, ListResult,
+    LogRequest, LogResult, ReadRequest, ReadResult, RevertRequest,
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -171,6 +172,30 @@ impl Client {
             .map_err(|error| ClientError::Protocol(format!("cannot encode commit: {error}")))?;
         args["idempotency_key"] = json!(idempotency_key);
         self.typed_request("commit", args).await
+    }
+
+    /// `log { path?, prefix?, before_seq?, limit? }`: commits newest first,
+    /// each with the files it changed.
+    pub async fn log(&self, request: &LogRequest) -> Result<LogResult, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode log: {error}")))?;
+        self.typed_request("log", args).await
+    }
+
+    /// `blame { path, at_seq? }`: each line with the commit that introduced it.
+    pub async fn blame(&self, request: &BlameRequest) -> Result<BlameResult, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode blame: {error}")))?;
+        self.typed_request("blame", args).await
+    }
+
+    /// `revert { seq, paths?, message?, idempotency_key }`: a new commit that
+    /// undoes commit `seq`. Resending the same request (same key) returns the
+    /// original result with `replayed: true`.
+    pub async fn revert(&self, request: &RevertRequest) -> Result<CommitResult, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode revert: {error}")))?;
+        self.typed_request("revert", args).await
     }
 
     /// Sends one request and waits for its reply. `args` must be a JSON

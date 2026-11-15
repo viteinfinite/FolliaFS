@@ -28,10 +28,10 @@ export interface StoredCommit {
   result: string;
 }
 
-/** Checks the `idempotency_key` of a commit request. */
+/** Checks the `idempotency_key` of a commit or revert request. */
 export function parseIdempotencyKey(value: unknown): string {
   if (value === undefined) {
-    throw invalid("commit needs `idempotency_key`: a unique string per commit, reused only to retry it");
+    throw invalid("needs `idempotency_key`: a unique string per commit or revert, reused only to retry it");
   }
   if (typeof value !== "string" || !KEY_PATTERN.test(value)) {
     throw invalid("`idempotency_key` must be 1 to 128 printable ASCII characters");

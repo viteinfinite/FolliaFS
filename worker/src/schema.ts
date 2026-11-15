@@ -100,8 +100,25 @@ function createConnections(sql: SqlStorage): void {
   `);
 }
 
+/**
+ * Version 3: the audit ops (CP7).
+ *
+ * `file_versions` by commit: `log` lists the files each commit changed,
+ * `revert` loads the files of one commit. The primary key columns (path,
+ * version) are part of every index of a WITHOUT ROWID table, so these
+ * lookups need no access to the table itself.
+ *
+ * `commits.reverts_seq`: the seq a revert commit undid, NULL for any other
+ * commit. `kind` stays the caller's kind, so a revert by a human is still a
+ * human commit.
+ */
+function addAuditSupport(sql: SqlStorage): void {
+  sql.exec("CREATE INDEX file_versions_by_commit ON file_versions (commit_seq)");
+  sql.exec("ALTER TABLE commits ADD COLUMN reverts_seq INTEGER");
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
-const MIGRATIONS: Migration[] = [createCoreTables, createConnections];
+const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport];
 
 /** The schema version a fully migrated namespace is at. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
