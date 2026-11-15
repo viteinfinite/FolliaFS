@@ -4,6 +4,7 @@
 
 import type { ContentCache } from "./content-cache";
 import { decodeBlob, encodeBlob } from "./core";
+import { type LeaseRow, liveLease } from "./leases/store";
 import type { FileState, Kind } from "./types";
 
 /** A `files` row with its path. */
@@ -429,6 +430,53 @@ export class NamespaceStore {
       }));
   }
 
+  /**
+   * The commits that produced versions of `path` above `afterVersion`,
+   * oldest first, at most `limit`, for an explicit rebase (follia-core
+   * rebase.rs). `author` and `kind` are null when the commit row is gone.
+   */
+  versionsAfter(
+    path: string,
+    afterVersion: number,
+    limit: number,
+  ): { seq: number; version: number; deleted: boolean; author: string | null; kind: string | null }[] {
+    return this.sql
+      .exec<{ seq: number; version: number; deleted: number; author: string | null; kind: string | null }>(
+        `SELECT file_versions.commit_seq AS seq, file_versions.version AS version,
+                file_versions.content_hash IS NULL AS deleted, commits.author AS author, commits.kind AS kind
+           FROM file_versions LEFT JOIN commits ON commits.seq = file_versions.commit_seq
+          WHERE file_versions.path = ? AND file_versions.version > ?
+          ORDER BY file_versions.version LIMIT ?`,
+        path,
+        afterVersion,
+        limit,
+      )
+      .toArray()
+      .map((row) => ({ ...row, deleted: row.deleted !== 0 }));
+  }
+
+  /** The seq of the commit that produced one version of a path, if it is in history. */
+  versionSeq(path: string, version: number): number | undefined {
+    const rows = this.sql
+      .exec<{ commit_seq: number }>("SELECT commit_seq FROM file_versions WHERE path = ? AND version = ?", path, version)
+      .toArray();
+    return rows.length === 0 ? undefined : rows[0].commit_seq;
+  }
+
+  /**
+   * The marks tombstones removed by pruning left on a folder prefix
+   * (src/history/prune.ts); undefined when none were removed under it.
+   */
+  prunedFolder(prefix: string): { max_seq: number; max_child_version: number } | undefined {
+    const rows = this.sql
+      .exec<{ max_seq: number; max_child_version: number }>(
+        "SELECT max_seq, max_child_version FROM pruned_folders WHERE prefix = ?",
+        prefix,
+      )
+      .toArray();
+    return rows.length === 0 ? undefined : rows[0];
+  }
+
   /** The `commits` row of one seq, without its epoch. */
   getCommit(seq: number): CommitInfo | undefined {
     const rows = this.sql
@@ -438,6 +486,23 @@ export class NamespaceStore {
   }
 
   // -- commits and meta -----------------------------------------------------
+
+  /**
+   * When the latest commit was made, or 0 for an empty namespace. A new
+   * commit is never recorded earlier, so commit times grow with seqs
+   * (history pruning relies on it, src/history/floor.ts).
+   */
+  headCreatedAt(): number {
+    const rows = this.sql
+      .exec<{ created_at: number }>("SELECT created_at FROM commits ORDER BY seq DESC LIMIT 1")
+      .toArray();
+    return rows.length === 0 ? 0 : rows[0].created_at;
+  }
+
+  /** The live lease on a path, if any (src/leases/). */
+  liveLease(path: string, now: number): LeaseRow | undefined {
+    return liveLease(this.sql, path, now);
+  }
 
   /** The seq of the latest commit, or 0 for an empty namespace. */
   headSeq(): number {

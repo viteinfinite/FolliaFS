@@ -19,7 +19,12 @@
 // - when `.follia/rules.json` is live or the commit touches `.follia/`,
 //   every row and live content under `.follia/`: JSON Schema validation
 //   reads the rules and the schemas they name, on the state after the
-//   commit (contract point 9). Configuration is small and admin-only.
+//   commit (contract point 9). Configuration is small and admin-only;
+// - the history floor, and the marks of pruned tombstones (`pruned`) for
+//   every folder-precondition and move_dir prefix and for the parent folder
+//   of every touched path (crates/follia-core/src/pruned.rs);
+// - for each `edit` with `rebase: true` whose `expect` is stale, the
+//   commits since the expected version (`rebase`, see `loadRebaseHistory`).
 //
 // The request is not validated here: a path that does not normalize is
 // skipped, and the core then rejects the commit as `invalid`.
@@ -27,7 +32,7 @@
 import { normalizePath, normalizePrefix } from "./core";
 import { isObject } from "./protocol";
 import type { FileRow, NamespaceStore } from "./storage";
-import type { FileState, StateView, UncheckedCommitInput } from "./types";
+import type { FileState, InterveningCommit, Kind, PrunedFolder, RebaseHistory, StateView, UncheckedCommitInput } from "./types";
 
 /** The paths and prefixes a commit needs, already normalized. */
 interface Needs {
@@ -45,6 +50,8 @@ interface Needs {
   moveDirTargets: Set<string>;
   /** Both prefixes of every move_dir, the root included. */
   moveDirPrefixes: Set<string>;
+  /** Edits with `rebase: true`: normalized path → the version they expect. */
+  rebases: Map<string, number>;
 }
 
 /** Loads every row and content the core needs to evaluate `input`. */
@@ -117,7 +124,79 @@ export function loadCommitState(store: NamespaceStore, input: UncheckedCommitInp
 
   // Object.fromEntries defines own properties, so a path such as
   // "__proto__" stays an ordinary key.
-  return { files: Object.fromEntries(files), contents: Object.fromEntries(contents) };
+  return {
+    files: Object.fromEntries(files),
+    contents: Object.fromEntries(contents),
+    rebase: Object.fromEntries(loadRebaseHistories(store, needs, files)),
+    history_floor_seq: store.historyFloorSeq(),
+    pruned: Object.fromEntries(loadPrunedMarks(store, needs)),
+  };
+}
+
+/**
+ * Most intervening commits loaded per rebased edit: one more than
+ * follia-core's MAX_REBASE_COMMITS, so it can tell "too many".
+ */
+const MAX_REBASE_LOAD = 101;
+
+/** The history of each rebased edit whose expected version is stale. */
+function loadRebaseHistories(
+  store: NamespaceStore,
+  needs: Needs,
+  files: Map<string, FileState>,
+): Map<string, RebaseHistory> {
+  const histories = new Map<string, RebaseHistory>();
+  for (const [path, expected] of needs.rebases) {
+    const row = files.get(path);
+    if (row !== undefined && !row.deleted && row.version > expected) {
+      histories.set(path, loadRebaseHistory(store, path, expected));
+    }
+  }
+  return histories;
+}
+
+/**
+ * The commits that changed `path` after version `expected`, oldest first,
+ * with the seq that produced `expected` (undefined when that version was
+ * pruned). The core decides whether they allow a rebase.
+ */
+function loadRebaseHistory(store: NamespaceStore, path: string, expected: number): RebaseHistory {
+  const commits: InterveningCommit[] = store.versionsAfter(path, expected, MAX_REBASE_LOAD).map((row) => ({
+    seq: row.seq,
+    version: row.version,
+    author: row.author,
+    kind: commitKind(row.kind),
+    deleted: row.deleted,
+    // Set for live co-editing saves once they exist (CP14).
+    live_session: false,
+  }));
+  return { expected_seq: store.versionSeq(path, expected) ?? null, commits };
+}
+
+/** A commit's kind; null when the row is gone (or holds an unknown kind), which the core refuses to rebase over. */
+function commitKind(kind: string | null): Kind | null {
+  return kind === "agent" || kind === "human" || kind === "system" ? kind : null;
+}
+
+/** The pruned-tombstone marks of every prefix the core may look at. */
+function loadPrunedMarks(store: NamespaceStore, needs: Needs): Map<string, PrunedFolder> {
+  const prefixes = new Set(needs.prefixes);
+  for (const path of needs.touched) {
+    prefixes.add(parentPrefix(path));
+  }
+  const marks = new Map<string, PrunedFolder>();
+  for (const prefix of prefixes) {
+    const mark = store.prunedFolder(prefix);
+    if (mark !== undefined) {
+      marks.set(prefix, mark);
+    }
+  }
+  return marks;
+}
+
+/** The folder prefix holding a normalized path: `a/b/c.md` → `a/b/`, `c.md` → "". */
+function parentPrefix(path: string): string {
+  return path.slice(0, path.lastIndexOf("/") + 1);
 }
 
 /**
@@ -210,6 +289,7 @@ function collectNeeds(input: UncheckedCommitInput): Needs {
     moveDirSources: new Set(),
     moveDirTargets: new Set(),
     moveDirPrefixes: new Set(),
+    rebases: new Map(),
   };
 
   for (const op of input.ops) {
@@ -222,6 +302,10 @@ function collectNeeds(input: UncheckedCommitInput): Needs {
         addPath(needs.touched, op.path);
         break;
       case "edit":
+        addPath(needs.touched, op.path);
+        addPath(needs.contentPaths, op.path);
+        addRebase(needs.rebases, op);
+        break;
       case "regex_replace":
       case "patch":
         addPath(needs.touched, op.path);
@@ -254,6 +338,17 @@ function collectNeeds(input: UncheckedCommitInput): Needs {
     }
   }
   return needs;
+}
+
+/** Records an edit with `rebase: true` and a version `expect`. */
+function addRebase(target: Map<string, number>, op: Record<string, unknown>): void {
+  if (op.rebase !== true || typeof op.expect !== "number" || typeof op.path !== "string") {
+    return;
+  }
+  const normalized = normalizePath(op.path);
+  if ("ok" in normalized) {
+    target.set(normalized.ok, op.expect);
+  }
 }
 
 function addPath(target: Set<string>, raw: unknown): void {

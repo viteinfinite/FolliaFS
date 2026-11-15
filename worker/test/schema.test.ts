@@ -21,13 +21,16 @@ describe("schema", () => {
         .map((row) => row.name),
     );
     expect(tables).toEqual([
+      "blob_gc_candidates",
       "blobs",
       "commits",
       "connections",
       "file_versions",
       "files",
       "idempotency",
+      "leases",
       "meta",
+      "pruned_folders",
       "subscriptions",
       "tokens",
     ]);
@@ -42,9 +45,9 @@ describe("schema", () => {
       { key: "history_budget_bytes", value: "2147483648" },
       { key: "history_floor_seq", value: "0" },
       { key: "namespace", value: "schema-meta" },
-      { key: "schema_version", value: "5" },
+      { key: "schema_version", value: "6" },
     ]);
-    expect(SCHEMA_VERSION).toBe(5);
+    expect(SCHEMA_VERSION).toBe(6);
   });
 
   it("gives files a created_seq column", async () => {
@@ -114,6 +117,7 @@ describe("schema", () => {
       const sql = state.storage.sql;
       // Take the namespace back to version 3, as CP7 left it, with a
       // connection opened by a static token.
+      dropVersion6Tables(sql);
       sql.exec("DROP TABLE subscriptions");
       sql.exec("DROP TABLE tokens");
       for (const column of ["paths", "token_id", "expires_at"]) {
@@ -132,7 +136,7 @@ describe("schema", () => {
       };
     });
     expect(result).toEqual({
-      version: "5",
+      version: "6",
       connection: [{ identity: "alice", paths: '["**"]', token_id: null, expires_at: null }],
       tokens: 0,
     });
@@ -156,13 +160,14 @@ describe("schema", () => {
         .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
         .one().value;
     });
-    expect(version).toBe("5");
+    expect(version).toBe("6");
   });
 
   it("upgrades a version 4 namespace with a subscriptions table", async () => {
     const result = await runInDurableObject(await created("schema-upgrade-v4"), (_instance, state) => {
       const sql = state.storage.sql;
       // Take the namespace back to version 4, as CP8 left it.
+      dropVersion6Tables(sql);
       sql.exec("DROP TABLE subscriptions");
       sql.exec("UPDATE meta SET value = '4' WHERE key = 'schema_version'");
 
@@ -175,6 +180,46 @@ describe("schema", () => {
           .map((row) => row.name),
       };
     });
-    expect(result).toEqual({ version: "5", columns: ["conn_id", "id", "prefix", "created_at"] });
+    expect(result).toEqual({ version: "6", columns: ["conn_id", "id", "prefix", "created_at"] });
+  });
+
+  it("upgrades a version 5 namespace with the lease and pruning tables, keeping its files", async () => {
+    const result = await runInDurableObject(await created("schema-upgrade-v5"), (_instance, state) => {
+      const sql = state.storage.sql;
+      // Take the namespace back to version 5, as CP9 left it, with a file.
+      dropVersion6Tables(sql);
+      sql.exec("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+      sql.exec(
+        "INSERT INTO files (path, content_hash, version, deleted, commit_seq, created_seq) VALUES ('a.md', 'h', 1, 0, 1, 1)",
+      );
+
+      migrate(state.storage);
+      const columns = (table: string) =>
+        sql
+          .exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`)
+          .toArray()
+          .map((row) => row.name);
+      return {
+        version: sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'").one().value,
+        files: sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM files").one().count,
+        leases: columns("leases"),
+        pruned: columns("pruned_folders"),
+        candidates: columns("blob_gc_candidates"),
+      };
+    });
+    expect(result).toEqual({
+      version: "6",
+      files: 1,
+      leases: ["path", "holder", "expires_at", "conn_id"],
+      pruned: ["prefix", "max_seq", "max_child_version"],
+      candidates: ["hash"],
+    });
   });
 });
+
+/** Takes a namespace's tables back to before version 6. */
+function dropVersion6Tables(sql: SqlStorage): void {
+  sql.exec("DROP TABLE leases");
+  sql.exec("DROP TABLE pruned_folders");
+  sql.exec("DROP TABLE blob_gc_candidates");
+}

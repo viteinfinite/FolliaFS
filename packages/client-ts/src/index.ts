@@ -1,4 +1,4 @@
-// @follia/client: read, list, batch, commit, log and subscribe over one
+// @follia/client: read, list, batch, commit, log, subscribe and leases over one
 // WebSocket to a Follia namespace. Zero runtime dependencies; uses the
 // global WebSocket (Node 22+, browsers).
 //

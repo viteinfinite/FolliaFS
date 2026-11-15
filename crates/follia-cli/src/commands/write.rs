@@ -43,6 +43,7 @@ pub fn edit(args: EditArgs, state: &SessionState) -> Result<PlannedCommit, CliEr
         old,
         new,
         expect: Some(expect),
+        rebase: args.rebase,
     };
     Ok(single(op, args.flags, format!("follia edit {}", args.path)))
 }
@@ -113,22 +114,21 @@ pub fn mv(args: MvArgs, state: &SessionState) -> Result<PlannedCommit, CliError>
 /// `follia mv-dir <from_prefix> <to_prefix>`: based on the source's
 /// `content_seq` from `--expect-content-seq` or the session's last `list`.
 pub fn mv_dir(args: MvDirArgs, state: &SessionState) -> Result<PlannedCommit, CliError> {
-    normalize_prefix(&args.from_prefix)
-        .map_err(|error| CliError::Rejected { error, hint: None })?;
+    normalize_prefix(&args.from_prefix).map_err(|error| CliError::rejected(error, None))?;
     let Some(expect_content_seq) = args
         .expect_content_seq
         .or_else(|| state.listed_content_seq(&args.from_prefix))
     else {
-        return Err(CliError::Rejected {
-            error: follia_core::FolliaError::invalid(format!(
+        return Err(CliError::rejected(
+            follia_core::FolliaError::invalid(format!(
                 "no content_seq known for {} in this session; run `follia list {}` first (or use --expect-content-seq)",
                 args.from_prefix, args.from_prefix
             )),
-            hint: Some(format!(
+            Some(format!(
                 "list the folder first: follia list {} (or use --expect-content-seq)",
                 args.from_prefix
             )),
-        });
+        ));
     };
     let op = Op::MoveDir {
         from_prefix: args.from_prefix.clone(),

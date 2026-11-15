@@ -18,12 +18,17 @@ import type {
   CommitRequest,
   CommitResult,
   Hello,
+  LeaseEvent,
+  LeaseOptions,
+  LeaseResult,
+  LeasesResult,
   ListResult,
   LogRequest,
   LogResult,
   ReadOptions,
   ReadPath,
   ReadResult,
+  ReleaseResult,
   ResyncReason,
   SubscribeReply,
 } from "./types.js";
@@ -123,6 +128,25 @@ export class FolliaClient {
       }
       return (await this.request("commit", args)) as CommitResult;
     }
+  }
+
+  /**
+   * Takes or renews an advisory lease ("I am editing this path"). It never
+   * blocks a commit. When someone else holds it, resolves with `granted:
+   * false` and their name: that is not an error.
+   */
+  lease(path: string, options: LeaseOptions = {}): Promise<LeaseResult> {
+    return this.request("lease", { path, ...options }) as Promise<LeaseResult>;
+  }
+
+  /** Releases a lease (its holder, or an admin); `released: false` when there was none. */
+  release(path: string): Promise<ReleaseResult> {
+    return this.request("release", { path }) as Promise<ReleaseResult>;
+  }
+
+  /** The live leases under a prefix ("" for all) that the token can see. */
+  leases(prefix = ""): Promise<LeasesResult> {
+    return this.request("leases", { prefix }) as Promise<LeasesResult>;
   }
 
   /**
@@ -300,8 +324,17 @@ export class FolliaClient {
     }
   }
 
-  /** Routes a change to every subscription it names, a resync to its one subscription. */
+  /** Routes a change or lease frame to every subscription it names, a resync to its one subscription. */
   private handleEvent(event: ServerEvent): void {
+    if (event.op === "lease" || event.op === "lease_released") {
+      const lease = event as unknown as LeaseEvent;
+      for (const subscription of this.subscriptions) {
+        if (subscription.serverId !== null && lease.subscriptions.includes(subscription.serverId)) {
+          subscription.deliverLease(lease);
+        }
+      }
+      return;
+    }
     if (event.op === "change") {
       const change = event as unknown as Change;
       for (const subscription of this.subscriptions) {

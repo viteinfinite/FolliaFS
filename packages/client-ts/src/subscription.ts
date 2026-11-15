@@ -4,7 +4,7 @@
 // subscribes again with `since_seq` and the server replays exactly what was
 // missed: no gap, no duplicate.
 
-import type { Change, Resync, ResyncReason, SubscribeReply } from "./types.js";
+import type { Change, LeaseEvent, Resync, ResyncReason, SubscribeReply } from "./types.js";
 
 export interface SubscribeOptions {
   /**
@@ -20,6 +20,12 @@ export interface SubscribeOptions {
    * subscription goes on from `resync.head_seq`.
    */
   onResync?(resync: Resync): void;
+  /**
+   * Called when a lease under the prefix is taken, renewed (`lease`) or
+   * ends (`lease_released`). Leases are advisory; they are not replayed
+   * after a reconnect: `client.leases(prefix)` lists the live ones.
+   */
+  onLease?(event: LeaseEvent): void;
 }
 
 export class ClientSubscription {
@@ -84,6 +90,10 @@ export class ClientSubscription {
       }
     }
     callSafely(() => this.options.onChange(change));
+  }
+
+  deliverLease(event: LeaseEvent): void {
+    callSafely(() => this.options.onLease?.(event));
   }
 
   deliverResync(frame: { reason: ResyncReason; epoch: number; head_seq: number }): void {

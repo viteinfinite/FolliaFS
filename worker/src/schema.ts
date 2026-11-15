@@ -173,8 +173,61 @@ function addSubscriptions(sql: SqlStorage): void {
   `);
 }
 
+/**
+ * Version 6: leases and history pruning (CP10).
+ *
+ * `leases` (src/leases/): advisory editing intent, one row per leased path.
+ * `conn_id` is set when the lease is bound to the socket that took it and
+ * goes with it; NULL otherwise. Live leases are those with `expires_at` in
+ * the future; the alarm deletes the others.
+ *
+ * `pruned_folders` (src/history/): what removed tombstones leave behind,
+ * per folder prefix ("" for the root): the highest commit seq of a removed
+ * tombstone anywhere under it (it still counts in folder sequences) and the
+ * highest version of one directly in it (a new file there starts above it,
+ * so versions are never reused). See crates/follia-core/src/pruned.rs.
+ *
+ * `blob_gc_candidates`: content hashes whose last history row may have been
+ * pruned. Blob GC checks each one against `files` and `file_versions` and
+ * deletes the blob only when nothing references it.
+ *
+ * The history settings (retention, budget, minimum floor age, prune
+ * interval) are optional `meta` keys with defaults in code
+ * (src/history/settings.ts); `history_budget_bytes` and
+ * `history_floor_seq` already exist since version 1.
+ */
+function addLeasesAndPruning(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE leases (
+      path TEXT PRIMARY KEY,
+      holder TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      conn_id TEXT
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec(`
+    CREATE TABLE pruned_folders (
+      prefix TEXT PRIMARY KEY,
+      max_seq INTEGER NOT NULL,
+      max_child_version INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec(`
+    CREATE TABLE blob_gc_candidates (
+      hash TEXT PRIMARY KEY
+    ) STRICT, WITHOUT ROWID
+  `);
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
-const MIGRATIONS: Migration[] = [createCoreTables, createConnections, addAuditSupport, addTokens, addSubscriptions];
+const MIGRATIONS: Migration[] = [
+  createCoreTables,
+  createConnections,
+  addAuditSupport,
+  addTokens,
+  addSubscriptions,
+  addLeasesAndPruning,
+];
 
 /** The schema version a fully migrated namespace is at. */
 export const SCHEMA_VERSION = MIGRATIONS.length;

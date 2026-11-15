@@ -26,6 +26,7 @@ pub fn check_expect(
         path: path.to_string(),
         expected: *expect,
         current: current_state(current),
+        rebase_refused: None,
     }))
 }
 
@@ -69,15 +70,22 @@ pub fn content_seq<'a>(entries: impl Iterator<Item = &'a FileState>) -> u64 {
 /// Checks a folder precondition against the rows under its prefix (contract
 /// point 3). Fails when the current seq is greater than the expected one.
 /// Exactly one of `membership_seq` and `content_seq` must be set.
+///
+/// `removed_seq` is the highest commit seq of the tombstones that history
+/// pruning removed under the prefix (see `pruned.rs`), 0 when none were:
+/// those tombstones still count for both sequences, so removing them never
+/// lets a stale listing pass.
 pub fn check_folder<'a>(
     pre: &FolderPrecondition,
     entries: impl Iterator<Item = &'a FileState>,
+    removed_seq: u64,
 ) -> Result<(), FolliaError> {
-    let (kind, expected_seq, current_seq) = match (pre.membership_seq, pre.content_seq) {
+    let (kind, expected_seq, computed_seq) = match (pre.membership_seq, pre.content_seq) {
         (Some(expected), None) => (FolderSeqKind::Membership, expected, membership_seq(entries)),
         (None, Some(expected)) => (FolderSeqKind::Content, expected, content_seq(entries)),
         _ => return Err(one_seq_required(&pre.prefix)),
     };
+    let current_seq = computed_seq.max(removed_seq);
     if current_seq > expected_seq {
         return Err(FolliaError::Conflict(ConflictInfo::Folder {
             prefix: pre.prefix.clone(),
@@ -148,6 +156,7 @@ mod tests {
                     deleted: false,
                     content_hash: Some("h2".into())
                 },
+                rebase_refused: None,
             })
         );
     }
@@ -180,14 +189,14 @@ mod tests {
             membership_seq: Some(2),
             content_seq: None,
         };
-        assert!(check_folder(&membership, rows.iter()).is_ok());
+        assert!(check_folder(&membership, rows.iter(), 0).is_ok());
 
         let content = FolderPrecondition {
             prefix: "a/".into(),
             membership_seq: None,
             content_seq: Some(8),
         };
-        let err = check_folder(&content, rows.iter()).unwrap_err();
+        let err = check_folder(&content, rows.iter(), 0).unwrap_err();
         assert!(matches!(
             err,
             FolliaError::Conflict(ConflictInfo::Folder {
@@ -207,7 +216,9 @@ mod tests {
             content_seq: Some(1),
         };
         assert_eq!(
-            check_folder(&both, std::iter::empty()).unwrap_err().code(),
+            check_folder(&both, std::iter::empty(), 0)
+                .unwrap_err()
+                .code(),
             "invalid"
         );
         let neither = FolderPrecondition {
@@ -216,10 +227,32 @@ mod tests {
             content_seq: None,
         };
         assert_eq!(
-            check_folder(&neither, std::iter::empty())
+            check_folder(&neither, std::iter::empty(), 0)
                 .unwrap_err()
                 .code(),
             "invalid"
         );
+    }
+
+    #[test]
+    fn removed_tombstones_still_count() {
+        // A tombstone at seq 7 was removed by pruning; the live row is older.
+        let rows = [live(1, 2, 2)];
+        let membership = FolderPrecondition {
+            prefix: "a/".into(),
+            membership_seq: Some(5),
+            content_seq: None,
+        };
+        assert!(check_folder(&membership, rows.iter(), 0).is_ok());
+        let err = check_folder(&membership, rows.iter(), 7).unwrap_err();
+        assert!(matches!(
+            err,
+            FolliaError::Conflict(ConflictInfo::Folder { current_seq: 7, .. })
+        ));
+        let fresh = FolderPrecondition {
+            membership_seq: Some(7),
+            ..membership
+        };
+        assert!(check_folder(&fresh, rows.iter(), 7).is_ok());
     }
 }

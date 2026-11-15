@@ -1,7 +1,7 @@
 //! Follia's core: pure, I/O-free functions that hold all of Follia's
 //! correctness logic (paths, hashing, edits, regex, JSON Patch, diffs,
-//! preconditions, commit evaluation, path globs, JSON Schema validation
-//! and blame attribution).
+//! preconditions, commit evaluation, path globs, JSON Schema validation,
+//! blame attribution and explicit rebase).
 //!
 //! Nothing in this crate touches a file system, clock, random source or
 //! network, so the same code runs natively and as WASM inside the writer.
@@ -18,6 +18,8 @@ pub mod json_patch;
 pub mod model;
 pub mod path;
 pub mod preconditions;
+pub mod pruned;
+pub mod rebase;
 pub mod regex_edit;
 pub mod validation;
 
@@ -37,6 +39,8 @@ pub use model::{
 };
 pub use path::{is_reserved, is_under, normalize_path, normalize_prefix};
 pub use preconditions::{check_expect, check_folder, content_seq, membership_seq};
+pub use pruned::{parent_prefix, PrunedFolder};
+pub use rebase::{InterveningCommit, RebaseHistory, Rebased, MAX_REBASE_COMMITS};
 pub use regex_edit::regex_replace;
 pub use validation::{parse_rules, Rule, SchemaError, RULES_PATH};
 

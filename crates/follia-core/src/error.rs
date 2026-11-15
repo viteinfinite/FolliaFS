@@ -38,6 +38,10 @@ pub enum ConflictInfo {
         path: String,
         expected: Expect,
         current: CurrentState,
+        /// Why an `edit` with `rebase: true` was not rebased (contract
+        /// point 7); absent for every other conflict.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rebase_refused: Option<String>,
     },
     /// A folder changed since the caller listed it (contract point 3).
     Folder {

@@ -52,7 +52,8 @@ pub async fn run(config: &Config, session: &mut Session, args: ReadArgs) -> Resu
     }
 }
 
-/// `--raw`: the content (or the diff) as is on stdout, a JSON header on stderr.
+/// `--raw`: the content (or the diff) as is on stdout, a JSON header on
+/// stderr (with the file's `lease`, when someone holds one).
 fn print_raw(file: &ReadFile) -> Result<(), CliError> {
     let (header, body): (Value, &str) = match file {
         ReadFile::Live {
@@ -60,6 +61,7 @@ fn print_raw(file: &ReadFile) -> Result<(), CliError> {
             version,
             content_hash,
             content,
+            ..
         } => (
             json!({ "path": path, "version": version, "content_hash": content_hash, "kind": "content" }),
             content,
@@ -70,6 +72,7 @@ fn print_raw(file: &ReadFile) -> Result<(), CliError> {
             content_hash,
             base_version,
             diff,
+            ..
         } => (
             json!({
                 "path": path, "version": version, "content_hash": content_hash,
@@ -87,12 +90,16 @@ fn print_raw(file: &ReadFile) -> Result<(), CliError> {
             "",
         ),
         ReadFile::Missing { path, .. } => {
-            return Err(CliError::Rejected {
-                error: FolliaError::NotFound { path: path.clone() },
-                hint: None,
-            })
+            return Err(CliError::rejected(
+                FolliaError::NotFound { path: path.clone() },
+                None,
+            ))
         }
     };
+    let mut header = header;
+    if let Some(lease) = file.lease() {
+        header["lease"] = json!(lease);
+    }
     eprintln!("{header}");
     let mut stdout = std::io::stdout().lock();
     stdout

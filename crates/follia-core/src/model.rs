@@ -158,6 +158,13 @@ pub enum Op {
         new: String,
         #[serde(default)]
         expect: Option<Expect>,
+        /// Explicit rebase (contract point 7): when `expect` is stale only
+        /// because of the caller's own commits, apply the edit to the
+        /// current content instead of failing (see `rebase.rs`). Omitted
+        /// from JSON when false, so payload hashes of older commits stay
+        /// the same.
+        #[serde(default, skip_serializing_if = "is_false")]
+        rebase: bool,
     },
     RegexReplace {
         path: String,
@@ -239,6 +246,10 @@ impl Caller {
     pub fn can_access(&self, path: &str) -> bool {
         any_glob_matches(&self.paths, path)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn all_paths() -> Vec<String> {

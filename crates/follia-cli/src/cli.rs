@@ -77,6 +77,13 @@ pub enum Command {
     /// Create the namespace (static admin token only).
     #[command(subcommand)]
     Namespace(NamespaceCommand),
+    /// Take or renew an advisory lease on a path ("I am editing this").
+    /// Never blocks commits; held by someone else → "granted": false (exit 0).
+    Lease(LeaseArgs),
+    /// Release a lease (its holder, or an admin).
+    Release(ReleaseArgs),
+    /// List the live leases under a prefix (default: the whole namespace).
+    Leases(LeasesArgs),
     /// Print one JSON line per commit under a prefix, live, until stopped.
     /// Reconnects on its own without gaps or duplicates; exits 3 on resync
     /// or epoch_changed (read again), 5 when the token is refused.
@@ -236,6 +243,13 @@ pub struct EditArgs {
     #[arg(long, requires = "old")]
     pub new: Option<String>,
 
+    /// If the file changed since the version you saw only through commits
+    /// of your own token (no human, no other identity), apply the edit to
+    /// the current content instead of failing; the result lists them under
+    /// "rebased" and the file becomes unseen: read it before the next write.
+    #[arg(long)]
+    pub rebase: bool,
+
     #[command(flatten)]
     pub flags: WriteFlags,
 }
@@ -351,6 +365,26 @@ pub struct BlameArgs {
     /// Print `seq author | line` per line instead of JSON.
     #[arg(long)]
     pub text: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseArgs {
+    pub path: String,
+
+    /// Seconds until the lease expires unless renewed (at most 3600).
+    #[arg(long, value_name = "SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub ttl: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    pub path: String,
+}
+
+#[derive(Debug, Args)]
+pub struct LeasesArgs {
+    /// Folder prefix (default: the whole namespace).
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -483,6 +517,18 @@ mod tests {
                 since: None
             })
         ));
+    }
+
+    #[test]
+    fn lease_ttl_defaults_and_is_bounded() {
+        let parsed = Cli::try_parse_from(["follia", "lease", "a.md"]).unwrap();
+        let Command::Lease(args) = parsed.command else {
+            panic!("expected lease");
+        };
+        assert_eq!(args.ttl, 300);
+        assert!(Cli::try_parse_from(["follia", "lease", "a.md", "--ttl", "3601"]).is_err());
+        assert!(Cli::try_parse_from(["follia", "lease", "a.md", "--ttl", "0"]).is_err());
+        assert!(Cli::try_parse_from(["follia", "edit", "a.md", "--rebase"]).is_ok());
     }
 
     #[test]

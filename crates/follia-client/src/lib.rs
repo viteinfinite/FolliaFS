@@ -22,7 +22,8 @@ pub use stream::{
 };
 pub use types::{
     BatchItem, BatchOutput, BatchRequest, BatchResult, BlameRequest, BlameResult, BlamedLine,
-    CommitRequest, CommitResult, CommittedFile, IssuedToken, ListEntry, ListResult, LogCommit,
-    LogFile, LogRequest, LogResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest,
-    ReadResult, RevertRequest, RevokedToken, Token, TokenCreateRequest, TokenList,
+    CommitRequest, CommitResult, CommittedFile, IssuedToken, Lease, LeaseHolder, LeaseRequest,
+    LeaseResult, LeasesResult, ListEntry, ListResult, LogCommit, LogFile, LogRequest, LogResult,
+    NotFound, NotModified, ReadFile, ReadPath, ReadRequest, ReadResult, ReleaseResult,
+    RevertRequest, RevokedToken, Token, TokenCreateRequest, TokenList,
 };

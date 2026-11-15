@@ -4,6 +4,7 @@
 // what adopting an epoch clears, and the per-request epoch check.
 
 import { clearIdempotency } from "./idempotency";
+import { clearLeases } from "./leases/store";
 import { invalid, OpError } from "./protocol";
 import type { NamespaceStore } from "./storage";
 import { clearSubscriptions } from "./subscriptions/registry";
@@ -11,12 +12,14 @@ import { clearSubscriptions } from "./subscriptions/registry";
 /**
  * Clears the state that belonged to the previous epoch. Runs inside the
  * transaction that sets the new `meta.epoch`, which also closes every
- * socket. Idempotency keys and subscriptions go now; live sessions (CP14)
- * and leases (CP10) will be cleared here too.
+ * socket. Idempotency keys, subscriptions and leases go now; live sessions
+ * (CP14) will be cleared here too. No lease frames are sent: every socket
+ * is closed with `epoch_changed` anyway.
  */
 export function onEpochChanged(sql: SqlStorage): void {
   clearIdempotency(sql);
   clearSubscriptions(sql);
+  clearLeases(sql);
 }
 
 /**

@@ -5,10 +5,12 @@
 // Everything after the access check and the payload hash runs inside one
 // `transactionSync` callback, synchronously: look up the idempotency key,
 // load the StateView, evaluate it with follia-core, then either enrich the
-// error or write the plan and store the result under the key. No `await`
+// error, or check the history budget (src/history/budget.ts), write the
+// plan and store the result under the key. No `await`
 // and no Promise anywhere on this path, so no other request can interleave.
 
 import { commitPayloadHash, evaluateCommit } from "../core";
+import { checkHistoryBudget } from "../history/budget";
 import {
   findStoredCommit,
   type IdempotencyScope,
@@ -20,7 +22,7 @@ import { PathScope } from "../path-scope";
 import { type AuthenticatedCaller, forbidden, invalid, isObject, OpError, tooLarge } from "../protocol";
 import { loadCommitState } from "../state-loader";
 import type { NamespaceStore } from "../storage";
-import type { Caller, CommitPlan, FileChange, StateView, UncheckedCommitInput } from "../types";
+import type { Caller, CommitPlan, FileChange, Rebased, StateView, UncheckedCommitInput } from "../types";
 import { enrichError } from "./conflict";
 
 /** follia-core's default `Limits.max_ops`, checked early so huge commits load nothing. */
@@ -40,6 +42,12 @@ export interface CommitResult {
   files: CommittedFile[];
   /** Present on a revert commit: the seq it undid. */
   reverts_seq?: number;
+  /**
+   * Present when edits were applied with an explicit rebase (contract
+   * point 7): each lists the commits it was rebased over. Clients mark
+   * those files as not seen by the model.
+   */
+  rebased?: Rebased[];
   /** Present on a retry: this is the stored result of the original commit. */
   replayed?: true;
 }
@@ -126,6 +134,7 @@ export function runCommit(
       // Failed commits are not stored: a retry is evaluated again.
       throw new OpError(enrichError(store, pathScope, evaluated.err));
     }
+    checkHistoryBudget(storage.sql, evaluated.ok);
     const result = applyPlan(store, caller, job.revertsSeq, input.message, state, evaluated.ok);
     storeCommit(storage.sql, scope, job.payloadHash, result, now);
     return result;
@@ -177,13 +186,18 @@ function applyPlan(
     author: caller.identity,
     kind: caller.kind,
     message,
-    created_at: Date.now(),
+    // Never earlier than the previous commit, even if the clock stepped
+    // back: history pruning finds "older than" by seq (src/history/floor.ts).
+    created_at: Math.max(Date.now(), store.headCreatedAt()),
     reverts_seq: revertsSeq,
   });
   const files = plan.changes.map((change) => applyChange(store, state, seq, change));
   const result: CommitResult = { seq, epoch, files };
   if (revertsSeq !== null) {
     result.reverts_seq = revertsSeq;
+  }
+  if (plan.rebased !== undefined && plan.rebased.length > 0) {
+    result.rebased = plan.rebased;
   }
   return result;
 }

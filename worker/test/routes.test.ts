@@ -42,11 +42,15 @@ describe("GET /v1/ns/:ns/_info", () => {
     expect(response.contentType).toBe(JSON_CONTENT_TYPE);
     expect(response.body).toEqual({
       namespace: "info-new",
-      schema_version: 5,
+      schema_version: 6,
       epoch: 1,
       head_seq: 0,
       core_version: CORE_CRATE_VERSION,
       file_count: 0,
+      history_floor_seq: 0,
+      database_size: expect.any(Number),
+      history_budget_bytes: 2147483648,
+      history_budget_full: false,
     });
   });
 

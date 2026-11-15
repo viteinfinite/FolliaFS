@@ -3,28 +3,41 @@
 // has work; the alarm is set to the earliest of those times, and only when
 // some task has work.
 //
-// Adding a task (lease expiry, the Yjs save, history pruning) means adding
-// one entry to ALARM_TASKS.
+// Adding a task (the Yjs save, coalesced purges) means adding one entry to
+// ALARM_TASKS.
 
+import { historyPruningTask } from "./history/task";
 import { deleteExpired, earliestExpiry } from "./idempotency";
+import { leaseExpiryTask } from "./leases/expiry";
+
+/**
+ * What tasks report for the namespace to act on once their transactions
+ * have committed (they cannot reach sockets themselves).
+ */
+export interface AlarmEffects {
+  /** Paths whose leases ended: subscribers get `lease_released`. */
+  releasedLeases: string[];
+}
 
 export interface AlarmTask {
   name: string;
   /** When the task next has work (ms since the Unix epoch), or null when it has none. */
-  nextDue(sql: SqlStorage): number | null;
+  nextDue(sql: SqlStorage, now: number): number | null;
   /** Does the work due at `now`. Synchronous; runs in its own transaction. */
-  run(sql: SqlStorage, now: number): void;
+  run(sql: SqlStorage, now: number, effects: AlarmEffects): void;
 }
 
 export const ALARM_TASKS: AlarmTask[] = [
   { name: "idempotency expiry", nextDue: earliestExpiry, run: deleteExpired },
+  leaseExpiryTask,
+  historyPruningTask,
 ];
 
 /** The earliest time any task has work, or null when none has. */
-export function nextAlarmTime(sql: SqlStorage, tasks: AlarmTask[] = ALARM_TASKS): number | null {
+export function nextAlarmTime(sql: SqlStorage, now: number, tasks: AlarmTask[] = ALARM_TASKS): number | null {
   let earliest: number | null = null;
   for (const task of tasks) {
-    const due = task.nextDue(sql);
+    const due = task.nextDue(sql, now);
     if (due !== null && (earliest === null || due < earliest)) {
       earliest = due;
     }
@@ -37,7 +50,7 @@ export function nextAlarmTime(sql: SqlStorage, tasks: AlarmTask[] = ALARM_TASKS)
  * work, or when the alarm is already set at or before that time.
  */
 export async function armAlarm(storage: DurableObjectStorage, tasks: AlarmTask[] = ALARM_TASKS): Promise<void> {
-  const due = nextAlarmTime(storage.sql, tasks);
+  const due = nextAlarmTime(storage.sql, Date.now(), tasks);
   if (due === null) {
     return;
   }
@@ -47,12 +60,14 @@ export async function armAlarm(storage: DurableObjectStorage, tasks: AlarmTask[]
   }
 }
 
-/** Runs every task whose work is due at `now`. */
-export function runDueTasks(storage: DurableObjectStorage, now: number, tasks: AlarmTask[] = ALARM_TASKS): void {
+/** Runs every task whose work is due at `now`; returns what they report. */
+export function runDueTasks(storage: DurableObjectStorage, now: number, tasks: AlarmTask[] = ALARM_TASKS): AlarmEffects {
+  const effects: AlarmEffects = { releasedLeases: [] };
   for (const task of tasks) {
-    const due = task.nextDue(storage.sql);
+    const due = task.nextDue(storage.sql, now);
     if (due !== null && due <= now) {
-      storage.transactionSync(() => task.run(storage.sql, now));
+      storage.transactionSync(() => task.run(storage.sql, now, effects));
     }
   }
+  return effects;
 }

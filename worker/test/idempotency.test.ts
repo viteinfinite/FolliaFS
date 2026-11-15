@@ -158,7 +158,7 @@ describe("the alarm", () => {
     client.close();
   });
 
-  it("deletes expired keys, re-arms for the rest, and stops when none are left", async () => {
+  it("deletes expired keys, re-arms for the rest, and leaves the alarm to history pruning when none are left", async () => {
     const namespace = "epoch-11";
     const client = await connect(namespace);
     const folder = uniqueFolder("expiry");
@@ -180,7 +180,11 @@ describe("the alarm", () => {
     await expireKey(namespace, newerKey);
     expect(await runDurableObjectAlarm(stubFor(namespace))).toBe(true);
     expect(await idempotencyRows(namespace)).toEqual([]);
-    expect(await alarmOf(namespace)).toBeNull();
+    // No key is left; the only work is history pruning, once the first
+    // commit above the floor is older than the 30-day retention.
+    const alarm = await alarmOf(namespace);
+    expect(alarm).not.toBeNull();
+    expect(alarm ?? 0).toBeGreaterThan(Date.now() + 29 * 24 * 60 * 60 * 1000);
     client.close();
   });
 });

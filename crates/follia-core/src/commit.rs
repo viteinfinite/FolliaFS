@@ -19,6 +19,8 @@ use crate::model::{
 };
 use crate::path::{is_reserved, is_under, normalize_path, normalize_prefix};
 use crate::preconditions::{check_expect, check_folder, content_seq, one_seq_required};
+use crate::pruned::{parent_prefix, PrunedFolder};
+use crate::rebase::{rebase_edit, RebaseHistory, RebaseRequest, Rebased, Refusal};
 use crate::regex_edit::regex_replace;
 use crate::validation::check_changes;
 
@@ -49,10 +51,24 @@ pub struct CommitInput {
 /// When `.follia/rules.json` is live or the commit touches `.follia/`, both
 /// maps also hold every row and live content under `.follia/`, so that
 /// validation (contract point 9) sees the rules and every schema.
+///
+/// History (CP10), all optional:
+/// - `rebase`: for each `edit` with `rebase: true` whose `expect` is stale,
+///   the commits since the expected version (`rebase.rs`);
+/// - `history_floor_seq`: the namespace's history floor;
+/// - `pruned`: the marks of removed tombstones (`pruned.rs`) for every
+///   folder-precondition and `move_dir` source prefix, and for the parent
+///   folder of every touched path.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StateView {
     pub files: BTreeMap<String, FileState>,
     pub contents: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rebase: BTreeMap<String, RebaseHistory>,
+    #[serde(default)]
+    pub history_floor_seq: u64,
+    #[serde(default)]
+    pub pruned: BTreeMap<String, PrunedFolder>,
 }
 
 impl StateView {
@@ -69,6 +85,21 @@ impl StateView {
     /// True when the path has a live (non-tombstone) row.
     pub fn is_live(&self, path: &str) -> bool {
         self.files.get(path).is_some_and(FileState::is_live)
+    }
+
+    /// The highest commit seq of tombstones pruned under a prefix (0 when
+    /// none were): it still counts in the prefix's folder sequences.
+    pub fn removed_seq(&self, prefix: &str) -> u64 {
+        self.pruned.get(prefix).map_or(0, |folder| folder.max_seq)
+    }
+
+    /// The highest version a pruned tombstone of a path without a row may
+    /// have had (0 when none was pruned in its folder): a new file starts
+    /// above it, so a stale `expect` never matches a different file.
+    pub fn retired_version(&self, path: &str) -> u64 {
+        self.pruned
+            .get(parent_prefix(path))
+            .map_or(0, |folder| folder.max_child_version)
     }
 
     /// The rows under a prefix whose paths the caller can see: folder
@@ -130,6 +161,9 @@ pub enum ChangeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CommitPlan {
     pub changes: Vec<FileChange>,
+    /// The edits applied with an explicit rebase (contract point 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebased: Vec<Rebased>,
 }
 
 /// An op after structural validation: normalized paths, `expect` present
@@ -145,6 +179,7 @@ enum CheckedOp<'a> {
         old: &'a str,
         new: &'a str,
         expect: Expect,
+        rebase: bool,
     },
     RegexReplace {
         path: String,
@@ -225,7 +260,8 @@ pub fn evaluate_commit(
         check_expect(path, expected, state.files.get(path))?;
     }
     for folder in &checked.folders {
-        check_folder(folder, state.visible_rows_under(&folder.prefix, caller))?;
+        let rows = state.visible_rows_under(&folder.prefix, caller);
+        check_folder(folder, rows, state.removed_seq(&folder.prefix))?;
     }
 
     let mut plan = PlanBuilder::new(limits, state);
@@ -351,11 +387,13 @@ fn check_op<'a>(
             old,
             new,
             expect,
+            rebase,
         } => CheckedOp::Edit {
             path: normalize_path(path)?,
             old,
             new,
             expect: require_expect("edit", path, *expect)?,
+            rebase: *rebase,
         },
         Op::RegexReplace {
             path,
@@ -503,9 +541,21 @@ fn apply_op(
             old,
             new,
             expect,
+            rebase,
         } => {
             let current = state.files.get(path);
-            check_expect(path, expect, current)?;
+            if let Err(conflict) = check_expect(path, expect, current) {
+                if !rebase {
+                    return Err(conflict);
+                }
+                let edit = StaleEdit {
+                    path,
+                    old,
+                    new,
+                    expect,
+                };
+                return apply_rebased_edit(&edit, conflict, state, caller, plan);
+            }
             let content = live_content(state, path)?;
             let updated = str_replace(content, old, new).map_err(|err| with_path(err, path))?;
             plan.upsert(path, updated, current, true)
@@ -556,7 +606,8 @@ fn apply_op(
             expect_content_seq,
             moves,
         } => {
-            let current_seq = content_seq(state.visible_rows_under(from_prefix, caller));
+            let current_seq = content_seq(state.visible_rows_under(from_prefix, caller))
+                .max(state.removed_seq(from_prefix));
             if current_seq > *expect_content_seq {
                 return Err(FolliaError::Conflict(ConflictInfo::Folder {
                     prefix: from_prefix.clone(),
@@ -576,6 +627,71 @@ fn apply_op(
             }
             Ok(())
         }
+    }
+}
+
+/// An `edit` with `rebase: true` whose `expect` failed.
+struct StaleEdit<'a> {
+    path: &'a str,
+    old: &'a str,
+    new: &'a str,
+    expect: &'a Expect,
+}
+
+/// Contract point 7: applies a stale edit to the current content when
+/// `rebase.rs` allows it, and records it in the plan; otherwise returns the
+/// original conflict with the reason it was not rebased.
+fn apply_rebased_edit(
+    edit: &StaleEdit,
+    conflict: FolliaError,
+    state: &StateView,
+    caller: &Caller,
+    plan: &mut PlanBuilder,
+) -> Result<(), FolliaError> {
+    let Expect::Version(expected_version) = *edit.expect else {
+        return Err(with_rebase_refusal(
+            conflict,
+            "only an edit based on a version can be rebased".into(),
+        ));
+    };
+    let current = state.files.get(edit.path);
+    let request = RebaseRequest {
+        path: edit.path,
+        expected_version,
+        current,
+        content: state.contents.get(edit.path).map(String::as_str),
+        old: edit.old,
+        new: edit.new,
+        history: state.rebase.get(edit.path),
+        history_floor_seq: state.history_floor_seq,
+        caller,
+    };
+    match rebase_edit(&request) {
+        Ok((rebased, updated)) => {
+            plan.upsert(edit.path, updated, current, true)?;
+            plan.rebased.push(rebased);
+            Ok(())
+        }
+        Err(Refusal::Conflict(reason)) => Err(with_rebase_refusal(conflict, reason)),
+        Err(Refusal::Error(error)) => Err(error),
+    }
+}
+
+/// Adds the reason a rebase was refused to a file conflict.
+fn with_rebase_refusal(conflict: FolliaError, reason: String) -> FolliaError {
+    match conflict {
+        FolliaError::Conflict(ConflictInfo::File {
+            path,
+            expected,
+            current,
+            ..
+        }) => FolliaError::Conflict(ConflictInfo::File {
+            path,
+            expected,
+            current,
+            rebase_refused: Some(reason),
+        }),
+        other => other,
     }
 }
 
@@ -628,6 +744,7 @@ struct PlanBuilder<'a> {
     limits: &'a Limits,
     state: &'a StateView,
     changes: Vec<FileChange>,
+    rebased: Vec<Rebased>,
     new_content_bytes: usize,
     /// Paths changed by earlier ops of this commit: true when made live,
     /// false when tombstoned. Consulted before `state`.
@@ -640,6 +757,7 @@ impl<'a> PlanBuilder<'a> {
             limits,
             state,
             changes: Vec::new(),
+            rebased: Vec::new(),
             new_content_bytes: 0,
             overlay: BTreeMap::new(),
         }
@@ -710,7 +828,7 @@ impl<'a> PlanBuilder<'a> {
         self.overlay.insert(path.to_string(), true);
         self.changes.push(FileChange {
             path: path.to_string(),
-            new_version: next_version(current),
+            new_version: self.next_version(path, current),
             kind: ChangeKind::Upsert {
                 content_hash: content_hash(&content),
                 content,
@@ -724,14 +842,24 @@ impl<'a> PlanBuilder<'a> {
         self.overlay.insert(path.to_string(), false);
         self.changes.push(FileChange {
             path: path.to_string(),
-            new_version: next_version(current),
+            new_version: self.next_version(path, current),
             kind: ChangeKind::Tombstone,
         });
+    }
+
+    /// Contract point 4: versions never reset, tombstones included. A path
+    /// without a row starts above any pruned tombstone it may have had.
+    fn next_version(&self, path: &str, current: Option<&FileState>) -> u64 {
+        match current {
+            Some(row) => row.version + 1,
+            None => self.state.retired_version(path) + 1,
+        }
     }
 
     fn finish(self) -> CommitPlan {
         CommitPlan {
             changes: self.changes,
+            rebased: self.rebased,
         }
     }
 }
@@ -741,11 +869,6 @@ fn path_collision(path: &str, existing: &str) -> FolliaError {
         path: path.to_string(),
         existing: existing.to_string(),
     })
-}
-
-/// Contract point 4: versions never reset, tombstones included.
-fn next_version(current: Option<&FileState>) -> u64 {
-    current.map_or(1, |row| row.version + 1)
 }
 
 #[cfg(test)]
@@ -814,6 +937,7 @@ mod tests {
                 old: "world".into(),
                 new: "there".into(),
                 expect: Some(Expect::Version(5)),
+                rebase: false,
             }],
             &state,
         )
@@ -840,6 +964,7 @@ mod tests {
                 old: "x".into(),
                 new: "y".into(),
                 expect: Some(Expect::Absent),
+                rebase: false,
             }],
             &StateView::default(),
         )
@@ -862,6 +987,7 @@ mod tests {
                 old: "x".into(),
                 new: "y".into(),
                 expect: Some(Expect::Version(1)),
+                rebase: false,
             }],
             &state,
         )

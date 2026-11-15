@@ -20,6 +20,15 @@
 // survive hibernation; heartbeats (`{"op":"ping"}`) are answered by the
 // runtime without waking the object.
 //
+// Leases (src/leases/) are advisory and live in SQLite; subscribers hear
+// about them with `lease` and `lease_released` frames. A lease bound to a
+// connection ends with its socket; the others end at their expiry, on the
+// alarm.
+//
+// The alarm (src/alarm.ts) is shared by idempotency expiry, lease expiry
+// and history pruning (src/history/), and is armed only when one of them
+// has work.
+//
 // Epochs (contract point 11): once per instance, before handling anything,
 // the object asks the control plane for its namespace's epoch and adopts it
 // if it differs from `meta.epoch`. The constructor does it when the
@@ -44,6 +53,9 @@ import { ContentCache } from "./content-cache";
 import { controlPlane } from "./control-do";
 import { coreVersion } from "./core";
 import { onEpochChanged } from "./epoch";
+import { readHistorySettings, readHistoryState } from "./history/settings";
+import { type LeaseEvent, publishLeaseEvents, released } from "./leases/events";
+import { takeConnectionLeases } from "./leases/store";
 import { handleFrame, type MessageContext } from "./messages";
 import { ALL_PATHS, type AuthenticatedCaller, isObject } from "./protocol";
 import { hasSchema, migrate } from "./schema";
@@ -62,6 +74,13 @@ export interface NamespaceInfo {
   core_version: string;
   /** Live files only; tombstones are not counted. */
   file_count: number;
+  /** Commits below this seq may have been pruned. */
+  history_floor_seq: number;
+  /** The SQLite database size in bytes, compared with the budget. */
+  database_size: number;
+  history_budget_bytes: number;
+  /** True while commits that store new content are refused (src/history/budget.ts). */
+  history_budget_full: boolean;
 }
 
 /** Heartbeats are answered by the runtime without waking the object. */
@@ -142,6 +161,7 @@ export class NamespaceDO extends DurableObject<Env> {
       .exec<{ file_count: number }>("SELECT COUNT(*) AS file_count FROM files WHERE deleted = 0")
       .one();
 
+    const sql = this.ctx.storage.sql;
     return {
       namespace: this.readMeta("namespace"),
       schema_version: Number(this.readMeta("schema_version")),
@@ -149,6 +169,10 @@ export class NamespaceDO extends DurableObject<Env> {
       head_seq: this.store.headSeq(),
       core_version: coreVersion(),
       file_count,
+      history_floor_seq: readHistoryState(sql).floorSeq,
+      database_size: sql.databaseSize,
+      history_budget_bytes: readHistorySettings(sql).budgetBytes,
+      history_budget_full: readHistoryState(sql).budgetFull,
     };
   }
 
@@ -265,6 +289,7 @@ export class NamespaceDO extends DurableObject<Env> {
       revokedTokenIds: [],
       committedSeqs: [],
       followUps: [],
+      leaseEvents: [],
     };
     const response = handleFrame(message, context);
     // Everything up to the `await` below runs in one synchronous turn: the
@@ -277,6 +302,7 @@ export class NamespaceDO extends DurableObject<Env> {
     for (const seq of context.committedSeqs) {
       this.publish(seq);
     }
+    this.publishLeases(context.leaseEvents);
     for (const tokenId of context.revokedTokenIds) {
       this.closeSocketsOf(tokenId);
     }
@@ -291,9 +317,15 @@ export class NamespaceDO extends DurableObject<Env> {
     }
   }
 
+  /** Tells subscribers about leases taken, renewed or released. */
+  private publishLeases(events: LeaseEvent[]): void {
+    publishLeaseEvents(this.subscriptions, this.ctx.getWebSockets(), events, Date.now());
+  }
+
   /** Runs the alarm tasks that are due, then sets the alarm for the next one. */
   async alarm(): Promise<void> {
-    runDueTasks(this.ctx.storage, Date.now());
+    const effects = runDueTasks(this.ctx.storage, Date.now());
+    this.publishLeases(released(effects.releasedLeases));
     await armAlarm(this.ctx.storage);
   }
 
@@ -309,12 +341,18 @@ export class NamespaceDO extends DurableObject<Env> {
     this.forget(ws);
   }
 
-  /** Forgets a socket's connection and, with it, its subscriptions. */
+  /**
+   * Forgets a socket's connection and, with it, its subscriptions and the
+   * leases bound to it (subscribers are told those are released).
+   */
   private forget(ws: WebSocket): void {
     const attachment = attachmentOf(ws);
     if (attachment !== undefined) {
-      closeConnection(this.ctx.storage.sql, attachment.conn_id);
+      const sql = this.ctx.storage.sql;
+      closeConnection(sql, attachment.conn_id);
       this.subscriptions.removeConnection(attachment.conn_id);
+      const paths = takeConnectionLeases(sql, attachment.conn_id, Date.now());
+      this.publishLeases(released(paths));
     }
   }
 

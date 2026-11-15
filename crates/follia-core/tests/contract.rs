@@ -151,6 +151,7 @@ fn edit(path: &str, old: &str, new: &str, expect: Expect) -> Op {
         old: old.into(),
         new: new.into(),
         expect: Some(expect),
+        rebase: false,
     }
 }
 
@@ -214,6 +215,7 @@ fn uc1_3_stale_write_conflicts() {
                 deleted: false,
                 content_hash: Some(content_hash("Abstract: human\n")),
             },
+            rebase_refused: None,
         })
     );
     assert_eq!(ns.content("talks/2026-12-my-talk.md"), "Abstract: human\n");
@@ -234,6 +236,7 @@ fn missing_expect_is_refused() {
             old: "x".into(),
             new: "y".into(),
             expect: None,
+            rebase: false,
         },
         Op::Patch {
             path: "a.md".into(),
@@ -1141,4 +1144,260 @@ fn schema_rules_reject_invalid_json_files_at_commit() {
             )]),
         )
         .is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Contract point 7: explicit rebase of an `edit`
+// ---------------------------------------------------------------------------
+
+fn rebase_edit_op(path: &str, old: &str, new: &str, expect: Expect) -> Op {
+    Op::Edit {
+        path: path.into(),
+        old: old.into(),
+        new: new.into(),
+        expect: Some(expect),
+        rebase: true,
+    }
+}
+
+/// `talks/a.md` at v1 (seq 1, by the human seed), then two edits by `by`
+/// (seq 2 and 3, v2 and v3), with the intervening commits after v1 loaded
+/// into the state view the way the writer loads them.
+fn namespace_edited_by(by: &Caller) -> Namespace {
+    let mut ns = Namespace::default();
+    ns.seed("talks/a.md", "title\nintro\nbody\n");
+    ns.commit(
+        by,
+        ops(vec![edit("talks/a.md", "intro", "Intro", version(1))]),
+    )
+    .unwrap();
+    ns.commit(
+        by,
+        ops(vec![edit("talks/a.md", "title", "Title", version(2))]),
+    )
+    .unwrap();
+    ns.state.rebase.insert(
+        "talks/a.md".into(),
+        follia_core::RebaseHistory {
+            expected_seq: Some(1),
+            commits: [(2, 2), (3, 3)]
+                .into_iter()
+                .map(|(seq, version)| follia_core::InterveningCommit {
+                    seq,
+                    version,
+                    author: Some(by.identity.clone()),
+                    kind: Some(by.kind),
+                    deleted: false,
+                    live_session: false,
+                })
+                .collect(),
+        },
+    );
+    ns
+}
+
+#[test]
+fn rebase_over_own_commits_applies_to_current_content() {
+    let mut ns = namespace_edited_by(&agent());
+    let plan = ns
+        .commit(
+            &agent(),
+            ops(vec![rebase_edit_op(
+                "talks/a.md",
+                "body",
+                "Body",
+                version(1),
+            )]),
+        )
+        .unwrap();
+    assert_eq!(ns.content("talks/a.md"), "Title\nIntro\nBody\n");
+    assert_eq!(ns.row("talks/a.md").version, 4);
+    assert_eq!(
+        plan.rebased,
+        vec![follia_core::Rebased {
+            path: "talks/a.md".into(),
+            from_version: 1,
+            to_version: 3,
+            over: vec![2, 3],
+        }]
+    );
+}
+
+#[test]
+fn rebase_over_a_human_commit_conflicts() {
+    let mut ns = namespace_edited_by(&human());
+    let err = ns
+        .commit(
+            &human(),
+            ops(vec![rebase_edit_op(
+                "talks/a.md",
+                "body",
+                "Body",
+                version(1),
+            )]),
+        )
+        .unwrap_err();
+    match err {
+        FolliaError::Conflict(ConflictInfo::File { rebase_refused, .. }) => {
+            assert!(rebase_refused.unwrap().contains("human"));
+        }
+        other => panic!("expected a file conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn rebase_over_another_agent_conflicts() {
+    let mut ns = namespace_edited_by(&agent());
+    let other = Caller {
+        identity: "agent-2".into(),
+        ..agent()
+    };
+    let err = ns
+        .commit(
+            &other,
+            ops(vec![rebase_edit_op(
+                "talks/a.md",
+                "body",
+                "Body",
+                version(1),
+            )]),
+        )
+        .unwrap_err();
+    assert_file_conflict(err, "talks/a.md");
+}
+
+#[test]
+fn rebase_keeps_other_ops_and_reads_strict() {
+    let mut ns = namespace_edited_by(&agent());
+    ns.seed("talks/b.md", "b");
+    // The rebased edit would apply, but the stale write next to it does not.
+    let err = ns
+        .commit(
+            &agent(),
+            ops(vec![
+                rebase_edit_op("talks/a.md", "body", "Body", version(1)),
+                write("talks/b.md", "B", version(0)),
+            ]),
+        )
+        .unwrap_err();
+    assert_file_conflict(err, "talks/b.md");
+
+    // A stale read of the same file fails before any op runs.
+    let mut input = ops(vec![rebase_edit_op(
+        "talks/a.md",
+        "body",
+        "Body",
+        version(1),
+    )]);
+    input.reads = vec![ReadPrecondition {
+        path: "talks/a.md".into(),
+        version: version(1),
+    }];
+    assert_file_conflict(ns.commit(&agent(), input).unwrap_err(), "talks/a.md");
+}
+
+#[test]
+fn validation_runs_after_a_rebase() {
+    let mut ns = Namespace::default();
+    ns.commit(
+        &admin(),
+        ops(vec![
+            write(
+                ".follia/rules.json",
+                r#"{"rules":[{"paths":["data/*.json"],"schema":".follia/price.schema.json"}]}"#,
+                Expect::Absent,
+            ),
+            write(
+                ".follia/price.schema.json",
+                r#"{"type":"object","properties":{"price":{"type":"number"}}}"#,
+                Expect::Absent,
+            ),
+        ]),
+    )
+    .unwrap();
+    let ops_by_agent =
+        |old: &str, new: &str, expect| ops(vec![edit("data/p.json", old, new, expect)]);
+    ns.commit(
+        &agent(),
+        ops(vec![write(
+            "data/p.json",
+            r#"{"price": 1, "n": "a"}"#,
+            Expect::Absent,
+        )]),
+    )
+    .unwrap();
+    ns.commit(&agent(), ops_by_agent(r#""a""#, r#""b""#, version(1)))
+        .unwrap();
+    ns.state.rebase.insert(
+        "data/p.json".into(),
+        follia_core::RebaseHistory {
+            expected_seq: Some(2),
+            commits: vec![follia_core::InterveningCommit {
+                seq: 3,
+                version: 2,
+                author: Some("agent-1".into()),
+                kind: Some(Kind::Agent),
+                deleted: false,
+                live_session: false,
+            }],
+        },
+    );
+    let err = ns
+        .commit(
+            &agent(),
+            ops(vec![rebase_edit_op(
+                "data/p.json",
+                "1",
+                r#""one""#,
+                version(1),
+            )]),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FolliaError::SchemaInvalid { .. }), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Contract point 4: tombstones removed below the history floor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_path_whose_tombstone_was_pruned_never_reuses_a_version() {
+    let mut ns = Namespace::default();
+    ns.seed("talks/a.md", "one");
+    ns.commit(&human(), ops(vec![delete("talks/a.md", version(1))]))
+        .unwrap();
+    // Pruning removes the tombstone (v2) and leaves a mark on its folder.
+    ns.state.files.remove("talks/a.md");
+    ns.state.pruned.insert(
+        "talks/".into(),
+        follia_core::PrunedFolder {
+            max_seq: 2,
+            max_child_version: 2,
+        },
+    );
+
+    // A writer still holding v1 or v2 conflicts; a create continues at v3.
+    let stale = ns
+        .commit(&human(), ops(vec![write("talks/a.md", "x", version(1))]))
+        .unwrap_err();
+    assert_file_conflict(stale, "talks/a.md");
+    ns.commit(
+        &human(),
+        ops(vec![write("talks/a.md", "two", Expect::Absent)]),
+    )
+    .unwrap();
+    assert_eq!(ns.row("talks/a.md").version, 3);
+
+    // A listing taken before the delete still sees the folder as changed.
+    let mut input = ops(vec![write("talks/b.md", "b", Expect::Absent)]);
+    input.folders = vec![FolderPrecondition {
+        prefix: "talks/".into(),
+        membership_seq: Some(1),
+        content_seq: None,
+    }];
+    let err = ns.commit(&human(), input).unwrap_err();
+    assert!(matches!(
+        err,
+        FolliaError::Conflict(ConflictInfo::Folder { .. })
+    ));
 }

@@ -5,6 +5,12 @@
 // are computed over those paths only, exactly as follia-core computes a
 // folder precondition for that caller: a token never learns that something
 // changed outside its globs, and its own preconditions stay consistent.
+//
+// Tombstones removed by history pruning still count: each prefix's
+// sequences are at least the seq its `pruned_folders` mark records, exactly
+// as follia-core checks a folder precondition. The mark is the same for
+// every caller, so it may reveal that something under the prefix was
+// deleted before the history floor, never which path.
 
 import { normalizePrefix } from "../core";
 import { PathScope } from "../path-scope";
@@ -38,11 +44,12 @@ export function list(store: NamespaceStore, caller: AuthenticatedCaller, args: R
   const prefix = normalized.ok;
   const scope = PathScope.of(caller);
   const seqs = scope.coversPrefix(prefix) ? store.prefixSeqs(prefix) : visibleSeqs(scope.filter(store.filesUnder(prefix)));
+  const removedSeq = store.prunedFolder(prefix)?.max_seq ?? 0;
   return {
     prefix,
     entries: scope.filter(store.listEntries(prefix)),
-    membership_seq: seqs.membership_seq,
-    content_seq: seqs.content_seq,
+    membership_seq: Math.max(seqs.membership_seq, removedSeq),
+    content_seq: Math.max(seqs.content_seq, removedSeq),
     head_seq: store.headSeq(),
     epoch: store.epoch(),
   };

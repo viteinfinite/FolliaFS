@@ -13,6 +13,11 @@
 //
 // Every path must be inside the caller's globs; otherwise the whole read is
 // `forbidden` (src/path-scope.ts).
+//
+// A current read shows the live lease on each path, if any (`lease:
+// {holder, expires_at}`, src/leases/), so an agent sees that someone is
+// editing the file before it starts. Snapshot reads show none: they are
+// history.
 
 import { unifiedDiff } from "../core";
 import { snapshotExpired } from "../epoch";
@@ -27,13 +32,23 @@ export const MAX_READ_PATHS = 100;
 /** A delta is sent only when it is shorter than this share of the current content. */
 export const MAX_DELTA_RATIO = 0.4;
 
-export type ReadFile =
+/** Who holds the lease on a file, and until when. */
+export interface LeaseInfo {
+  holder: string;
+  expires_at: number;
+}
+
+export type ReadFile = (
   | { path: string; version: number; content_hash: string; content: string }
   /** `version` is the tombstone's version when the path was deleted. */
   | { path: string; status: "not_found"; version?: number }
   | { path: string; status: "not_modified"; version: number; content_hash: string }
   /** The change from `base_version` to `version`, as a unified diff. */
-  | { path: string; version: number; content_hash: string; base_version: number; diff: string };
+  | { path: string; version: number; content_hash: string; base_version: number; diff: string }
+) & {
+  /** Present on a current read when the path is leased. */
+  lease?: LeaseInfo;
+};
 
 export interface ReadResult {
   files: ReadFile[];
@@ -63,7 +78,9 @@ export function read(store: NamespaceStore, caller: AuthenticatedCaller, args: R
   const epoch = store.epoch();
   const headSeq = store.headSeq();
   if (args.at_seq === undefined) {
-    return { files: requests.map((request) => readCurrent(store, request)), epoch, head_seq: headSeq };
+    const now = Date.now();
+    const files = requests.map((request) => withLease(store, readCurrent(store, request), now));
+    return { files, epoch, head_seq: headSeq };
   }
 
   const atSeq = parseAtSeq(store, args.at_seq);
@@ -79,6 +96,15 @@ export function read(store: NamespaceStore, caller: AuthenticatedCaller, args: R
     head_seq: headSeq,
     at_seq: atSeq,
   };
+}
+
+/** Adds the live lease on the file's path, if any. */
+function withLease(store: NamespaceStore, file: ReadFile, now: number): ReadFile {
+  const lease = store.liveLease(file.path, now);
+  if (lease === undefined) {
+    return file;
+  }
+  return { ...file, lease: { holder: lease.holder, expires_at: lease.expires_at } };
 }
 
 function readCurrent(store: NamespaceStore, request: PathRequest): ReadFile {

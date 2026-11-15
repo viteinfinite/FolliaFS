@@ -13,7 +13,8 @@
 # folder and uses fresh session files for an agent and a human, so it can be
 # rerun. The namespace is created first if needed (with the admin token).
 # The CP8 scenarios issue and revoke their own tokens and leave no
-# validation rules behind. The `watch` scenario follows commits live. The
+# validation rules behind. The CP10 scenarios rebase edits and take short
+# leases. The `watch` scenario follows commits live. The
 # last scenario bumps the namespace's epoch (a simulated restore), with a
 # `follia watch` open to see it stop. Prints one PASS/FAIL line per
 # scenario; exits non-zero if any failed.
@@ -583,6 +584,69 @@ check "revoked id" "$(jget "$OUT" id)" "$SCOPED_ID"
 run scoped read "$RUN/scoped/a.md"
 check "revoked token exit" "$CODE" 5
 check "revoked token status" "$(jget "$OUT" status)" forbidden
+done_scenario
+
+# --- CP10: explicit rebase and leases ------------------------------------------
+
+scenario "CP10 edit --rebase: over the agent's own commit it applies and marks the file unseen; over a human's it exits 3"
+REBASED="$RUN/talks/rebase.md"
+printf 'title\nintro\nbody\n' >"$WORK/rebase.md"
+run agent write --create "$REBASED" <"$WORK/rebase.md"
+check "create exit" "$CODE" 0
+check "session saw v1" "$(jget "$(cat "$AGENT_SESSION")" seen "$REBASED")" 1
+# Another process with the same agent token (no session) changes the file.
+run script edit "$REBASED" --expect 1 --old "intro" --new "Intro"
+check "same-identity edit exit" "$CODE" 0
+OWN_SEQ="$(jget "$OUT" seq)"
+run agent edit "$REBASED" --old "body" --new "Body"
+check "strict edit exits 3" "$CODE" 3
+run agent edit "$REBASED" --rebase --old "body" --new "Body"
+check "rebased edit exit" "$CODE" 0
+check "rebased version" "$(jget "$OUT" files 0 version)" 3
+check "rebased from" "$(jget "$OUT" rebased 0 from_version)" 1
+check "rebased to" "$(jget "$OUT" rebased 0 to_version)" 2
+check "rebased over" "$(jget "$OUT" rebased 0 over 0)" "$OWN_SEQ"
+check "file unseen after rebase" "$(jget "$(cat "$AGENT_SESSION")" seen "$REBASED")" null
+run agent edit "$REBASED" --old "Body" --new "Body."
+check "next write needs a read (exit 4)" "$CODE" 4
+run agent read "$REBASED"
+check "content after rebase" "$(jget "$OUT" files 0 content)" "$(printf 'title\nIntro\nBody')"
+check "read version" "$(jget "$OUT" files 0 version)" 3
+run human read "$REBASED"
+run human edit "$REBASED" --old "title" --new "Title" -m "human fixes the title"
+check "human edit exit" "$CODE" 0
+run agent edit "$REBASED" --rebase --old "Body" --new "Body!"
+check "rebase over a human exits 3" "$CODE" 3
+check "conflict status" "$(jget "$OUT" status)" conflict
+check_contains "rebase refused" "$(jget "$OUT" rebase_refused)" "another identity"
+check_contains "conflict diff" "$(jget "$OUT" diff)" "+Title"
+done_scenario
+
+scenario "CP10 leases: a lease shows in read and leases, others are told who holds it, then it expires"
+LEASED="$RUN/talks/leased.md"
+run agent lease "$LEASED" --ttl 2
+check "lease exit" "$CODE" 0
+check "granted" "$(jget "$OUT" granted)" true
+check "holder" "$(jget "$OUT" holder)" claude-agent
+run human lease "$LEASED"
+check "taken lease exit" "$CODE" 0
+check "not granted" "$(jget "$OUT" granted)" false
+check "held by" "$(jget "$OUT" holder)" claude-agent
+run reader leases "$RUN/talks"
+check "leases exit" "$CODE" 0
+check "listed lease" "$(jget "$OUT" leases 0 path)" "$LEASED"
+run human read "$LEASED"
+check "read shows the lease" "$(jget "$OUT" files 0 lease holder)" claude-agent
+run human release "$LEASED"
+check "release by another exits 5" "$CODE" 5
+sleep 3
+run reader leases "$RUN/talks"
+check "expired lease is gone" "$(jget "$OUT" leases 0)" null
+run human lease "$LEASED" --ttl 60
+check "free again" "$(jget "$OUT" granted)" true
+run human release "$LEASED"
+check "release exit" "$CODE" 0
+check "released" "$(jget "$OUT" released)" true
 done_scenario
 
 # --- Change stream: follia watch ------------------------------------------------

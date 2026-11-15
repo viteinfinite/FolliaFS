@@ -20,7 +20,10 @@
 //!   `seen`. It is never fetched from the server.
 //! - A commit carries the read set as `reads` and `folders` (membership),
 //!   minus the paths it writes. On success, `seen` takes the new versions
-//!   (deleted paths become `absent`) and the read set is cleared. On a
+//!   (deleted paths become `absent`) and the read set is cleared. A file
+//!   the server rebased an edit of (`edit --rebase`, contract point 7) is
+//!   removed from `seen` instead: the model never saw its new content, so
+//!   the next write of it needs a read first. On a
 //!   conflict the read set is cleared too (something in it is stale; the
 //!   agent reads what it needs again) and `seen` is kept. On any other
 //!   error the file is left as it was.
@@ -146,8 +149,10 @@ impl SessionState {
     }
 
     /// After a successful commit: written paths are seen at their new
-    /// version (deleted ones as `absent`). The read set was what this commit
-    /// relied on, so it is cleared when it was attached.
+    /// version (deleted ones as `absent`), except rebased ones, which become
+    /// unseen (contract point 7: the client marks the file as unseen by the
+    /// model). The read set was what this commit relied on, so it is
+    /// cleared when it was attached.
     pub fn record_commit(&mut self, result: &CommitResult, read_set_attached: bool) {
         for file in &result.files {
             let version = if file.deleted {
@@ -156,6 +161,9 @@ impl SessionState {
                 Expect::Version(file.version)
             };
             self.seen.insert(file.path.clone(), version);
+        }
+        for rebased in &result.rebased {
+            self.seen.remove(&rebased.path);
         }
         if read_set_attached {
             self.read_set = ReadSet::default();
@@ -175,15 +183,15 @@ impl SessionState {
         if let Some(expect) = explicit {
             return Ok(expect);
         }
-        let key = normalize_path(path).map_err(|error| CliError::Rejected { error, hint: None })?;
+        let key = normalize_path(path).map_err(|error| CliError::rejected(error, None))?;
         match self.seen.get(&key) {
             Some(expect) => Ok(*expect),
-            None => Err(CliError::Rejected {
-                error: follia_core::FolliaError::invalid(format!(
+            None => Err(CliError::rejected(
+                follia_core::FolliaError::invalid(format!(
                     "no known version of {key} in this session; {READ_FIRST_HINT}"
                 )),
-                hint: Some(format!("{key}: {READ_FIRST_HINT}")),
-            }),
+                Some(format!("{key}: {READ_FIRST_HINT}")),
+            )),
         }
     }
 
@@ -559,12 +567,37 @@ mod tests {
             files: vec![committed("a.md", 2, false), committed("old.md", 6, true)],
             reverts_seq: None,
             replayed: false,
+            rebased: Vec::new(),
         };
         state.record_commit(&result, true);
         assert_eq!(state.seen["a.md"], Expect::Version(2));
         // A tombstone's version cannot be used to recreate: it is "absent".
         assert_eq!(state.seen["old.md"], Expect::Absent);
         assert_eq!(state.read_set, ReadSet::default());
+    }
+
+    #[test]
+    fn a_rebased_file_becomes_unseen() {
+        let mut state = state();
+        state.seen.insert("a.md".into(), Expect::Version(1));
+        let result = CommitResult {
+            seq: 5,
+            epoch: 1,
+            files: vec![committed("a.md", 4, false), committed("b.md", 2, false)],
+            reverts_seq: None,
+            replayed: false,
+            rebased: vec![follia_core::Rebased {
+                path: "a.md".into(),
+                from_version: 1,
+                to_version: 3,
+                over: vec![3, 4],
+            }],
+        };
+        state.record_commit(&result, true);
+        assert!(!state.seen.contains_key("a.md"));
+        assert_eq!(state.seen["b.md"], Expect::Version(2));
+        let error = state.resolve_expect("a.md", None).unwrap_err();
+        assert!(matches!(error, CliError::Rejected { .. }));
     }
 
     #[test]
@@ -577,6 +610,7 @@ mod tests {
             files: vec![committed("b.md", 1, false)],
             reverts_seq: None,
             replayed: false,
+            rebased: Vec::new(),
         };
         state.record_commit(&result, false);
         assert_eq!(state.seen["b.md"], Expect::Version(1));

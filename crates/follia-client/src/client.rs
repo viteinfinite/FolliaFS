@@ -31,9 +31,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::error::{ClientError, ErrorStatus, ServerError};
 use crate::stream::{EventSender, StreamEvent, SubscribeRequest, Subscribed, Subscription};
 use crate::types::{
-    BatchRequest, BatchResult, BlameRequest, BlameResult, CommitRequest, CommitResult, ListResult,
-    LogRequest, LogResult, ReadRequest, ReadResult, RevertRequest, RevokedToken,
-    TokenCreateRequest, TokenList,
+    BatchRequest, BatchResult, BlameRequest, BlameResult, CommitRequest, CommitResult,
+    LeaseRequest, LeaseResult, LeasesResult, ListResult, LogRequest, LogResult, ReadRequest,
+    ReadResult, ReleaseResult, RevertRequest, RevokedToken, TokenCreateRequest, TokenList,
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -238,6 +238,25 @@ impl Client {
             .await?;
         self.waiters.lock().unwrap().streams.remove(subscription_id);
         Ok(())
+    }
+
+    /// `lease { path, ttl_seconds?, bind_to_connection? }`: advisory editing
+    /// intent. Someone else's live lease is `granted: false`, not an error.
+    pub async fn lease(&self, request: &LeaseRequest) -> Result<LeaseResult, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode lease: {error}")))?;
+        self.typed_request("lease", args).await
+    }
+
+    /// `release { path }`: ends a lease (its holder or an admin).
+    pub async fn release(&self, path: &str) -> Result<ReleaseResult, ClientError> {
+        self.typed_request("release", json!({ "path": path })).await
+    }
+
+    /// `leases { prefix }`: the live leases under a prefix the token can see.
+    pub async fn leases(&self, prefix: &str) -> Result<LeasesResult, ClientError> {
+        self.typed_request("leases", json!({ "prefix": prefix }))
+            .await
     }
 
     /// `token_create`: issues a token (admins only). The result carries the

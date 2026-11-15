@@ -34,8 +34,9 @@ pub enum CliError {
     /// From the connection or the server.
     Client(ClientError),
     /// Refused locally before anything was sent, with an optional hint.
+    /// Boxed: a conflict is large, and every `Result` here carries this type.
     Rejected {
-        error: FolliaError,
+        error: Box<FolliaError>,
         hint: Option<String>,
     },
     /// The session state file could not be read, parsed or written.
@@ -52,9 +53,14 @@ pub enum CliError {
 impl CliError {
     /// A local `invalid` rejection.
     pub fn invalid(message: impl Into<String>) -> CliError {
+        CliError::rejected(FolliaError::invalid(message), None)
+    }
+
+    /// A local rejection with an optional hint.
+    pub fn rejected(error: FolliaError, hint: Option<String>) -> CliError {
         CliError::Rejected {
-            error: FolliaError::invalid(message),
-            hint: None,
+            error: Box::new(error),
+            hint,
         }
     }
 
@@ -81,7 +87,7 @@ impl CliError {
                 json!({ "status": "protocol", "message": message })
             }
             CliError::Rejected { error, .. } => {
-                serde_json::to_value(error).unwrap_or_else(|_| json!({ "status": error.code() }))
+                serde_json::to_value(&**error).unwrap_or_else(|_| json!({ "status": error.code() }))
             }
             CliError::Session(message) => json!({ "status": "session", "message": message }),
             CliError::Io(message) => json!({ "status": "io", "message": message }),
@@ -216,10 +222,7 @@ mod tests {
     #[test]
     fn local_errors_map_to_exit_codes() {
         assert_eq!(CliError::invalid("x").exit_code(), 4);
-        let not_found = CliError::Rejected {
-            error: FolliaError::NotFound { path: "a".into() },
-            hint: None,
-        };
+        let not_found = CliError::rejected(FolliaError::NotFound { path: "a".into() }, None);
         assert_eq!(not_found.exit_code(), 4);
         assert_eq!(
             CliError::Client(ClientError::Transport("x".into())).exit_code(),

@@ -4,6 +4,7 @@
 
 mod blame;
 mod commit;
+mod lease;
 mod list;
 mod log;
 mod namespace;
@@ -51,6 +52,9 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
         Command::Revert(args) => return revert::run(config, session, args).await,
         Command::Token(command) => return token::run(config, session, command).await,
         Command::Namespace(command) => return namespace::run(config, command).await,
+        Command::Lease(args) => return lease::lease(config, session, args).await,
+        Command::Release(args) => return lease::release(config, session, args).await,
+        Command::Leases(args) => return lease::leases(config, session, args).await,
         Command::Write(args) => write::write(args, &session.state)?,
         Command::Edit(args) => write::edit(args, &session.state)?,
         Command::Regex(args) => write::regex(args, &session.state)?,

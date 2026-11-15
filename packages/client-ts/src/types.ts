@@ -16,13 +16,23 @@ export interface ReadOptions {
   at_seq?: number;
 }
 
-export type ReadFile =
+/** Who holds the lease on a file, and until when (ms since the Unix epoch). */
+export interface LeaseHolder {
+  holder: string;
+  expires_at: number;
+}
+
+export type ReadFile = (
   | { path: string; version: number; content_hash: string; content: string }
   /** `version` is the tombstone's version when the path was deleted. */
   | { path: string; status: "not_found"; version?: number }
   | { path: string; status: "not_modified"; version: number; content_hash: string }
   /** The change from `base_version` to `version`, as a unified diff. */
-  | { path: string; version: number; content_hash: string; base_version: number; diff: string };
+  | { path: string; version: number; content_hash: string; base_version: number; diff: string }
+) & {
+  /** On a current read: someone is editing this path (an advisory lease). */
+  lease?: LeaseHolder;
+};
 
 export interface ReadResult {
   files: ReadFile[];
@@ -75,11 +85,22 @@ export interface CommittedFile {
   content_hash: string | null;
 }
 
+/** An `edit` with `rebase: true` applied over the caller's own commits. */
+export interface Rebased {
+  path: string;
+  from_version: number;
+  to_version: number;
+  /** The seqs rebased over, oldest first. */
+  over: number[];
+}
+
 export interface CommitResult {
   seq: number;
   epoch: number;
   files: CommittedFile[];
   reverts_seq?: number;
+  /** Edits that were rebased: whoever made them has not seen those files' new content. */
+  rebased?: Rebased[];
   /** Present when this is the stored result of an earlier attempt with the same key. */
   replayed?: true;
 }
@@ -145,6 +166,46 @@ export interface Resync {
   epoch: number;
   /** The subscription goes on from this seq. */
   head_seq: number;
+}
+
+/** A lease taken or renewed under a subscription's prefix. */
+export interface LeaseFrame {
+  op: "lease";
+  subscriptions: string[];
+  path: string;
+  holder: string;
+  expires_at: number;
+}
+
+/** A lease released, expired or gone with its connection. */
+export interface LeaseReleasedFrame {
+  op: "lease_released";
+  subscriptions: string[];
+  path: string;
+}
+
+export type LeaseEvent = LeaseFrame | LeaseReleasedFrame;
+
+export interface LeaseOptions {
+  /** Seconds until it expires unless renewed (default 300, at most 3600). */
+  ttl_seconds?: number;
+  /** Release it when this connection closes. */
+  bind_to_connection?: boolean;
+}
+
+/** `granted: false` means someone else holds it: `holder` and `expires_at` are theirs. */
+export type LeaseResult =
+  | { granted: true; path: string; holder: string; expires_at: number; bound: boolean }
+  | { granted: false; path: string; holder: string; expires_at: number };
+
+export interface ReleaseResult {
+  path: string;
+  released: boolean;
+}
+
+export interface LeasesResult {
+  prefix: string;
+  leases: { path: string; holder: string; expires_at: number }[];
 }
 
 /** The server's reply to `subscribe`. */

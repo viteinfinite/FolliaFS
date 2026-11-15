@@ -8,6 +8,8 @@
 
 import { staticIdentities } from "./auth";
 import { checkRequestEpoch } from "./epoch";
+import type { LeaseEvent } from "./leases/events";
+import { lease, type LeaseCaller, leases, release } from "./leases/ops";
 import { batch } from "./ops/batch";
 import { blame } from "./ops/blame";
 import { commit, type CommitResult } from "./ops/commit";
@@ -51,6 +53,11 @@ export interface MessageContext {
    * right after the reply, before anything else.
    */
   followUps: unknown[];
+  /**
+   * Filled by `lease` and `release`: what subscribers are told once the
+   * reply has been sent.
+   */
+  leaseEvents: LeaseEvent[];
 }
 
 /** Answers one frame. Never throws: unexpected failures become an `internal` error. */
@@ -99,6 +106,18 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     }
     case "unsubscribe":
       return unsubscribe(context.subscriptions, context.connId, args);
+    case "lease": {
+      const outcome = lease(context.storage.sql, leaseCaller(context), args);
+      context.leaseEvents.push(...outcome.events);
+      return outcome.result;
+    }
+    case "release": {
+      const outcome = release(context.storage.sql, leaseCaller(context), args);
+      context.leaseEvents.push(...outcome.events);
+      return outcome.result;
+    }
+    case "leases":
+      return leases(context.storage.sql, leaseCaller(context), args);
     case "token_create":
       return tokenCreate(context.storage.sql, context.caller, args, Date.now(), staticIdentities(context.env));
     case "token_list":
@@ -111,6 +130,10 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     default:
       throw invalid(`unknown op ${JSON.stringify(op)}`);
   }
+}
+
+function leaseCaller(context: MessageContext): LeaseCaller {
+  return { caller: context.caller, connId: context.connId, now: Date.now() };
 }
 
 /** Records a new commit for the change stream; a replayed retry announces nothing. */

@@ -289,6 +289,44 @@ describe("subscribe", () => {
   });
 });
 
+describe("leases", () => {
+  it("sends lease, release and leases, and routes lease frames to onLease without moving the resume point", async () => {
+    const [follia, connection] = await connectClient();
+
+    const leased = follia.lease("data/a.json", { ttl_seconds: 60, bind_to_connection: true });
+    const leaseRequest = await connection.nextRequest();
+    expect(leaseRequest).toMatchObject({ op: "lease", path: "data/a.json", ttl_seconds: 60, bind_to_connection: true });
+    connection.reply(leaseRequest, { granted: false, path: "data/a.json", holder: "other", expires_at: 9 });
+    expect(await leased).toEqual({ granted: false, path: "data/a.json", holder: "other", expires_at: 9 });
+
+    const released = follia.release("data/a.json");
+    const releaseRequest = await connection.nextRequest();
+    expect(releaseRequest).toMatchObject({ op: "release", path: "data/a.json" });
+    connection.reply(releaseRequest, { path: "data/a.json", released: false });
+    expect(await released).toEqual({ path: "data/a.json", released: false });
+
+    const listed = follia.leases("data/");
+    const leasesRequest = await connection.nextRequest();
+    expect(leasesRequest).toMatchObject({ op: "leases", prefix: "data/" });
+    connection.reply(leasesRequest, { prefix: "data/", leases: [] });
+    expect(await listed).toEqual({ prefix: "data/", leases: [] });
+
+    const events: string[] = [];
+    const subscribed = follia.subscribe("data/", {
+      onChange: () => {},
+      onLease: (event) => events.push(`${event.op} ${event.path}`),
+    });
+    const subscribe = await connection.nextRequest();
+    connection.reply(subscribe, subscribeReply("s1", 4, 0));
+    const handle = await subscribed;
+    connection.send({ op: "lease", subscriptions: ["s1"], path: "data/a.json", holder: "bot", expires_at: 9 });
+    connection.send({ op: "lease", subscriptions: ["other"], path: "data/b.json", holder: "bot", expires_at: 9 });
+    connection.send({ op: "lease_released", subscriptions: ["s1"], path: "data/a.json" });
+    await vi.waitFor(() => expect(events).toEqual(["lease data/a.json", "lease_released data/a.json"]));
+    expect(handle.lastSeq).toBe(4);
+  });
+});
+
 describe("a refused token", () => {
   it("stops the client: no reconnect, onClose with a ForbiddenError", async () => {
     const closes: Error[] = [];

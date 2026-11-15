@@ -1,7 +1,7 @@
 //! Request and response types, mirroring the server's JSON
 //! (worker/src/ops/*.ts).
 
-use follia_core::{FolderPrecondition, Op, ReadPrecondition};
+use follia_core::{FolderPrecondition, Op, ReadPrecondition, Rebased};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,7 +70,8 @@ pub struct ReadResult {
     pub at_seq: Option<u64>,
 }
 
-/// One file of a read.
+/// One file of a read. On a current read, `lease` says who is editing
+/// the path, if anyone (an advisory lease).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadFile {
@@ -80,6 +81,8 @@ pub enum ReadFile {
         version: u64,
         content_hash: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<LeaseHolder>,
     },
     /// The change since `base_version` (from `since_version`), as a unified diff.
     Delta {
@@ -88,6 +91,8 @@ pub enum ReadFile {
         content_hash: String,
         base_version: u64,
         diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<LeaseHolder>,
     },
     /// Unchanged (from `if_hash` or `since_version`): no content.
     NotModified {
@@ -95,6 +100,8 @@ pub enum ReadFile {
         status: NotModified,
         version: u64,
         content_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<LeaseHolder>,
     },
     Missing {
         path: String,
@@ -102,7 +109,16 @@ pub enum ReadFile {
         /// The tombstone's version when the path was deleted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<LeaseHolder>,
     },
+}
+
+/// Who holds the lease on a file, and until when (ms since the Unix epoch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseHolder {
+    pub holder: String,
+    pub expires_at: u64,
 }
 
 impl ReadFile {
@@ -112,6 +128,16 @@ impl ReadFile {
             | ReadFile::Delta { path, .. }
             | ReadFile::NotModified { path, .. }
             | ReadFile::Missing { path, .. } => path,
+        }
+    }
+
+    /// The live lease on the path, if a current read reported one.
+    pub fn lease(&self) -> Option<&LeaseHolder> {
+        match self {
+            ReadFile::Live { lease, .. }
+            | ReadFile::Delta { lease, .. }
+            | ReadFile::NotModified { lease, .. }
+            | ReadFile::Missing { lease, .. } => lease.as_ref(),
         }
     }
 }
@@ -217,6 +243,10 @@ pub struct CommitResult {
     /// same idempotency key: nothing was committed this time.
     #[serde(default, skip_serializing_if = "is_false")]
     pub replayed: bool,
+    /// The edits applied with `rebase: true` over the caller's own commits
+    /// (contract point 7). The model has not seen the result of those files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebased: Vec<Rebased>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -410,6 +440,53 @@ pub struct RevokedToken {
     pub revoked_at: u64,
 }
 
+/// A `lease` request: advisory editing intent on one path.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LeaseRequest {
+    pub path: String,
+    /// Seconds until it expires unless renewed (default 300, at most 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// Release the lease when this connection closes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bind_to_connection: bool,
+}
+
+/// The reply to `lease`. `granted: false` (someone else holds it) is not an
+/// error: `holder` and `expires_at` then describe their lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseResult {
+    pub granted: bool,
+    pub path: String,
+    pub holder: String,
+    pub expires_at: u64,
+    /// Present when granted: whether the lease ends with the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<bool>,
+}
+
+/// The reply to `release`: false when the path had no live lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseResult {
+    pub path: String,
+    pub released: bool,
+}
+
+/// A live lease, as `leases` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub path: String,
+    pub holder: String,
+    pub expires_at: u64,
+}
+
+/// The reply to `leases { prefix }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasesResult {
+    pub prefix: String,
+    pub leases: Vec<Lease>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,7 +522,8 @@ mod tests {
                 path: "d".into(),
                 status: NotModified::NotModified,
                 version: 5,
-                content_hash: "h5".into()
+                content_hash: "h5".into(),
+                lease: None,
             }
         );
         assert_eq!(
@@ -455,7 +533,8 @@ mod tests {
                 version: 7,
                 content_hash: "h7".into(),
                 base_version: 6,
-                diff: "@@".into()
+                diff: "@@".into(),
+                lease: None,
             }
         );
         assert_eq!(result.files[2].path(), "c");
@@ -583,5 +662,46 @@ mod tests {
         let value = serde_json::to_value(&issued).unwrap();
         assert_eq!(value["token"], "fol_x");
         assert_eq!(value["id"], "tok_1");
+    }
+
+    #[test]
+    fn read_files_carry_their_lease() {
+        let result: ReadResult = serde_json::from_value(json!({"epoch": 1, "files": [
+            {"path": "a", "version": 2, "content_hash": "h", "content": "x",
+             "lease": {"holder": "bot", "expires_at": 9}},
+            {"path": "b", "status": "not_found", "lease": {"holder": "bot", "expires_at": 9}},
+            {"path": "c", "version": 1, "content_hash": "h", "content": "y"}
+        ]}))
+        .unwrap();
+        let holder = LeaseHolder {
+            holder: "bot".into(),
+            expires_at: 9,
+        };
+        assert_eq!(result.files[0].lease(), Some(&holder));
+        assert_eq!(result.files[1].lease(), Some(&holder));
+        assert_eq!(result.files[2].lease(), None);
+        let printed = serde_json::to_value(&result.files[0]).unwrap();
+        assert_eq!(printed["lease"]["holder"], "bot");
+        assert!(serde_json::to_value(&result.files[2])
+            .unwrap()
+            .get("lease")
+            .is_none());
+    }
+
+    #[test]
+    fn commit_result_lists_rebased_edits() {
+        let result: CommitResult = serde_json::from_value(json!({
+            "seq": 9, "epoch": 1, "files": [],
+            "rebased": [{"path": "a.md", "from_version": 1, "to_version": 3, "over": [7, 8]}]
+        }))
+        .unwrap();
+        assert_eq!(result.rebased[0].over, [7, 8]);
+        let plain: CommitResult =
+            serde_json::from_value(json!({"seq": 9, "epoch": 1, "files": []})).unwrap();
+        assert!(plain.rebased.is_empty());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("rebased")
+            .is_none());
     }
 }

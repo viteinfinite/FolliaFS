@@ -436,6 +436,7 @@ mod tests {
                 .into_iter()
                 .chain(live_state(&[("data/old.json", "garbage")]).contents)
                 .collect(),
+            ..StateView::default()
         };
         let changes = [upsert("data/new.json", r#"{"items": []}"#)];
         assert_eq!(check_changes(&changes, &state), Ok(()));
