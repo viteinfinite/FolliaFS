@@ -30,6 +30,7 @@ import type {
   ReadResult,
   ReleaseResult,
   ResyncReason,
+  RevertRequest,
   SubscribeReply,
 } from "./types.js";
 
@@ -43,6 +44,12 @@ export interface ConnectOptions {
   reconnect?: BackoffOptions;
   /** Called once when the client stops for good: closed, or its token refused. */
   onClose?: (error: Error) => void;
+  /**
+   * Called when a connection opens (`true`) or is lost (`false`), for
+   * instance to show "offline" in a UI. Not called for the first
+   * connection `connect` waits for, nor after the client stopped.
+   */
+  onConnectionChange?: (connected: boolean) => void;
   /** A WebSocket constructor, if the global one is missing or must be replaced. */
   WebSocket?: WebSocketConstructor;
 }
@@ -118,16 +125,17 @@ export class FolliaClient {
    * with the same key on the next connection: the server either commits
    * it or returns the first result (`replayed: true`), never both.
    */
-  async commit(request: CommitRequest): Promise<CommitResult> {
-    const args = { ...request, idempotency_key: request.idempotency_key ?? crypto.randomUUID() };
-    try {
-      return (await this.request("commit", args)) as CommitResult;
-    } catch (error) {
-      if (!(error instanceof TransportError)) {
-        throw error;
-      }
-      return (await this.request("commit", args)) as CommitResult;
-    }
+  commit(request: CommitRequest): Promise<CommitResult> {
+    return this.sendOnceMore("commit", { ...request, idempotency_key: request.idempotency_key ?? crypto.randomUUID() });
+  }
+
+  /**
+   * Undoes commit `seq` (or only its changes to `paths`) with a new commit.
+   * Sent like `commit`: with an idempotency key (generated when absent),
+   * once more on the next connection if the reply is lost.
+   */
+  revert(request: RevertRequest): Promise<CommitResult> {
+    return this.sendOnceMore("revert", { ...request, idempotency_key: request.idempotency_key ?? crypto.randomUUID() });
   }
 
   /**
@@ -184,6 +192,18 @@ export class FolliaClient {
     return connection.request(op, args);
   }
 
+  /** Sends a request carrying an idempotency key; after a transport failure, sends it once more. */
+  private async sendOnceMore(op: string, args: Record<string, unknown>): Promise<CommitResult> {
+    try {
+      return (await this.request(op, args)) as CommitResult;
+    } catch (error) {
+      if (!(error instanceof TransportError)) {
+        throw error;
+      }
+      return (await this.request(op, args)) as CommitResult;
+    }
+  }
+
   /** Closes the connection; no reconnect, no callback after this. */
   close(): void {
     if (this.stopped !== null) {
@@ -205,10 +225,13 @@ export class FolliaClient {
   }
 
   /** A connection is up: requests may go, subscriptions are sent again. */
-  private attach(connection: Connection): void {
+  private attach(connection: Connection, isReconnect = false): void {
     if (this.stopped !== null) {
       connection.close();
       return;
+    }
+    if (isReconnect) {
+      this.options.onConnectionChange?.(true);
     }
     this.connection = connection;
     this.latestHello = connection.hello;
@@ -233,6 +256,7 @@ export class FolliaClient {
       return;
     }
     if (reason.type !== "closed_by_client") {
+      this.options.onConnectionChange?.(false);
       // An epoch change is no reason to stop: the subscriptions come back
       // with their old epoch and each gets a `resync`.
       void this.reconnect();
@@ -246,7 +270,7 @@ export class FolliaClient {
         return;
       }
       try {
-        this.attach(await this.open());
+        this.attach(await this.open(), true);
         return;
       } catch {
         // Still unreachable: wait longer and try again.

@@ -15,9 +15,16 @@
     { "tag": "v1", "new_sqlite_classes": ["NamespaceDO"] },
     { "tag": "v2", "new_sqlite_classes": ["ControlDO"] }
   ],
-  // Sites are served at <namespace>.<SITE_DOMAIN> (src/site/). Vars are not
-  // inherited by environments, so each one sets its own.
-  "vars": { "SITE_DOMAIN": "localhost" },
+  // The editing UI (src/editor/): built by packages/editor-ui into this
+  // folder (generated, gitignored). The Worker runs first for every request,
+  // so a site host never gets the UI's files: it serves them only under
+  // /ui/ on EDITOR_HOST.
+  "assets": { "directory": "../packages/editor-ui/dist", "binding": "ASSETS", "run_worker_first": true },
+  // Sites are served at <namespace>.<SITE_DOMAIN> (src/site/); the editing UI
+  // on EDITOR_HOST only, an origin no site shares (127.0.0.1 in development,
+  // while sites use localhost and *.localhost). Vars are not inherited by
+  // environments, so each one sets its own.
+  "vars": { "SITE_DOMAIN": "localhost", "EDITOR_HOST": "127.0.0.1" },
   "env": {
     "dev": {
       "name": "follia-dev",
@@ -31,7 +38,8 @@
         { "tag": "v1", "new_sqlite_classes": ["NamespaceDO"] },
         { "tag": "v2", "new_sqlite_classes": ["ControlDO"] }
       ],
-      "vars": { "SITE_DOMAIN": "localhost" }
+      "assets": { "directory": "../packages/editor-ui/dist", "binding": "ASSETS", "run_worker_first": true },
+      "vars": { "SITE_DOMAIN": "localhost", "EDITOR_HOST": "127.0.0.1" }
     }
   }
 }

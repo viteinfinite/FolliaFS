@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "build:wasm": "../scripts/build-wasm.sh",
-    "dev": "pnpm build:wasm && wrangler dev --env dev",
+    "build:ui": "pnpm --dir ../packages/editor-ui build",
+    "dev": "pnpm build:wasm && pnpm build:ui && wrangler dev --env dev",
     "typecheck": "tsc --noEmit",
-    "test": "pnpm build:wasm && vitest run",
-    "check:bundle": "pnpm build:wasm && wrangler deploy --dry-run --env dev --outdir dist",
+    "test": "pnpm build:wasm && pnpm build:ui && vitest run",
+    "check:bundle": "pnpm build:wasm && pnpm build:ui && wrangler deploy --dry-run --env dev --outdir dist",
     "types": "wrangler types"
   },
   "devDependencies": {

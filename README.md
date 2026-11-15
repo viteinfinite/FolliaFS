@@ -9,9 +9,11 @@ Requirements: Rust with the `wasm32-unknown-unknown` target, the `wasm-bindgen` 
 ```sh
 cargo test --workspace          # Rust core and WASM wrapper
 
+(cd packages/editor-ui && pnpm install)   # the editing UI, served by the Worker
+
 cd worker
 pnpm install
-pnpm dev                        # builds the WASM, then `wrangler dev --env dev` on localhost:8787
+pnpm dev                        # builds the WASM and the UI, then `wrangler dev --env dev` on localhost:8787
 pnpm test                       # vitest in workerd, with real Durable Object SQLite
 pnpm typecheck                  # needs the WASM built once (pnpm build:wasm)
 pnpm check:bundle               # `wrangler deploy --dry-run`: reports the bundle size
@@ -108,6 +110,20 @@ open http://localhost:8787/site/demo/deck/         # path mode, for browsers tha
 scripts/gate-demo.sh          # ROUNDS=8 for a longer run
 ```
 
+## Editing UI
+
+With `pnpm dev` running, open **http://127.0.0.1:8787/ui/** (the editor has its own host, see below), paste a token (`dev-human-token`) and pick the namespace. The header shows the token's identity and scopes (from `GET /v1/ns/:ns/_whoami`).
+
+- **Files**: the tree lists what the token can read; "New file" creates an empty file (`expect: "absent"`), "Delete" asks first.
+- **Autosave** (plain mode): after 1.5 s without typing, and at least every 5 s while typing, the editor commits the whole text with `expect` = the version it is based on (never `"any"`), with an idempotency key; a save whose reply was lost is resent with the same key before anything newer. The header shows the path, the version and "Saved" / "Unsaved changes" / "Saving…".
+- **Live**: another writer's commit reloads the file in place when there are no unsaved changes (the cursor stays where it was). With unsaved changes, the **conflict view** opens at once: "claude-agent (agent) changed this file", their version and yours side by side with the differing lines marked, and *Keep mine* (commit your text on their version), *Take theirs*, or *Edit a merge* (both versions between conflict markers; saved on their version). If the file moves again, the save conflicts again: nothing is overwritten unseen.
+- **History**: the file's `log`, and *Revert* of one commit's change to this file (the `revert` op, refused while you have unsaved changes); a conflict or error is shown under the history.
+- **Errors**: schema errors (one line each), `forbidden`, `too_large`; a lease held by someone else is a warning. Read-only tokens get a read-only editor.
+
+**Hosts.** The UI is served only under `/ui/` on `EDITOR_HOST` (`vars` in `worker/wrangler.jsonc`: `127.0.0.1` in development), never on a site host, and path-mode sites (`/site/<ns>/`) are refused on that host, so no agent-written page shares the editor's origin (and its token). Sites stay on `localhost` and `*.localhost`. In production, set `EDITOR_HOST` to a host of its own, outside `SITE_DOMAIN`. The UI keeps the token in `sessionStorage` (this tab only), renders file content as text only, and is served with a strict CSP (no inline script, connections to its own origin only), `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `nosniff`.
+
+The UI is plain TypeScript in `packages/editor-ui` (`src/logic/` holds the pure parts: autosave state machine, line diff, conflict decisions), bundled with esbuild into `dist/ui/`, which the Worker serves as static assets. `pnpm build`, `pnpm typecheck`, `pnpm test` (vitest) there; `worker`'s `pnpm dev` and `pnpm test` build it first. `scripts/ui-e2e.sh` drives it in a real browser (agent-browser) against `pnpm dev` while the agent edits with the CLI: open, autosave, live update, the three conflict resolutions, revert.
+
 ## TS client
 
 `packages/client-ts` (`@follia/client`) is for Node backends (22+) and browsers: ESM, no runtime dependencies, the global `WebSocket`, the token sent as the `follia.token.<token>` subprotocol.
@@ -125,7 +141,7 @@ const subscription = await client.subscribe("data/", {
 });
 ```
 
-`read`, `list`, `batch`, `log`, `commit`, `subscribe`, `lease`, `release`, `leases` and `request(op, args)` for anything else. `subscribe` takes an optional `onLease` for the `lease` / `lease_released` frames under its prefix (not replayed after a reconnect: call `leases(prefix)`). A commit result's `rebased` lists edits sent with `rebase: true` that were applied over the caller's own commits. Requests are pipelined. Server errors are typed (`ConflictError`, `InvalidError`, `ForbiddenError`, `NotFoundError`, `EpochChangedError`, …) and carry the server's body in `error.body`; a lost connection is a `TransportError`. `commit` generates an idempotency key when there is none and, after a transport failure, resends once with the same key. The client reconnects on its own with backoff (250 ms doubling to 5 s, with jitter); requests made meanwhile wait, and every subscription is sent again from the last seq it delivered, so no change is missed or repeated. After an epoch change (`epoch_changed` closes the socket) the subscriptions come back with their old epoch and get `onResync`. A refused token stops the client and calls `onClose`. Develop it with `pnpm install`, `pnpm typecheck`, `pnpm test` (vitest against a fake server) and `pnpm build` (to `dist/`).
+`read`, `list`, `batch`, `log`, `commit`, `revert`, `subscribe`, `lease`, `release`, `leases` and `request(op, args)` for anything else. `subscribe` takes an optional `onLease` for the `lease` / `lease_released` frames under its prefix (not replayed after a reconnect: call `leases(prefix)`). A commit result's `rebased` lists edits sent with `rebase: true` that were applied over the caller's own commits. Requests are pipelined. Server errors are typed (`ConflictError`, `InvalidError`, `ForbiddenError`, `NotFoundError`, `EpochChangedError`, …) and carry the server's body in `error.body`; a lost connection is a `TransportError`. `commit` and `revert` generate an idempotency key when there is none and, after a transport failure, resend once with the same key; both accept the `epoch` their base versions were read in (a restore since then fails them with `epoch_changed`). `onConnectionChange(connected)` reports lost connections and reconnects. The client reconnects on its own with backoff (250 ms doubling to 5 s, with jitter); requests made meanwhile wait, and every subscription is sent again from the last seq it delivered, so no change is missed or repeated. After an epoch change (`epoch_changed` closes the socket) the subscriptions come back with their old epoch and get `onResync`. A refused token stops the client and calls `onClose`. Develop it with `pnpm install`, `pnpm typecheck`, `pnpm test` (vitest against a fake server) and `pnpm build` (to `dist/`).
 
 ## CLI
 

@@ -12,14 +12,17 @@ import {
   TOKEN_HASH_HEADER,
 } from "./auth";
 import { controlPlane } from "./control-do";
+import { isEditorHost, isEditorRoute, refusePathModeSite, serveEditor } from "./editor/serve";
 import { isNamespaceName } from "./namespace-name";
 import { serveSite } from "./site/serve";
 import { siteTarget } from "./site/route";
+import { whoami } from "./whoami";
 
 export { ControlDO } from "./control-do";
 export { NamespaceDO } from "./namespace-do";
 
 const INFO_ROUTE = /^\/v1\/ns\/([^/]+)\/_info$/;
+const WHOAMI_ROUTE = /^\/v1\/ns\/([^/]+)\/_whoami$/;
 const SOCKET_ROUTE = /^\/v1\/ns\/([^/]+)\/ws$/;
 const BUMP_EPOCH_ROUTE = /^\/v1\/ns\/([^/]+)\/_admin\/bump-epoch$/;
 const CREATE_ROUTE = /^\/v1\/ns\/([^/]+)\/_admin\/create$/;
@@ -29,10 +32,19 @@ export default {
     const url = new URL(request.url);
 
     // Public, read-only sites: `<ns>.<SITE_DOMAIN>` for every path, or
-    // `/site/<ns>/...` on this host (src/site/route.ts).
+    // `/site/<ns>/...` on this host (src/site/route.ts), except on the
+    // editor host, which no site may share (src/editor/serve.ts).
     const site = siteTarget(url, env.SITE_DOMAIN);
     if (site !== undefined) {
+      if (site.base !== "" && isEditorHost(url, env)) {
+        return refusePathModeSite();
+      }
       return serveSite(request, env, ctx, site);
+    }
+
+    // The editing UI, on the editor host only.
+    if (isEditorRoute(url, env)) {
+      return serveEditor(request, env, url);
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
@@ -42,6 +54,12 @@ export default {
     const infoMatch = INFO_ROUTE.exec(url.pathname);
     if (request.method === "GET" && infoMatch !== null) {
       return namespaceInfo(env, infoMatch[1]);
+    }
+
+    const whoamiMatch = WHOAMI_ROUTE.exec(url.pathname);
+    if (request.method === "GET" && whoamiMatch !== null) {
+      const namespace = whoamiMatch[1];
+      return isNamespaceName(namespace) ? whoami(request, env, namespace, namespaceStub(env, namespace)) : invalidNamespace();
     }
 
     const socketMatch = SOCKET_ROUTE.exec(url.pathname);

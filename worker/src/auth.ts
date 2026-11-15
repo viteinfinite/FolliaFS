@@ -44,7 +44,8 @@ interface TokenGrant {
 
 /** Who presented the token, as far as the Worker can tell. */
 export type Credential =
-  | { type: "static"; caller: AuthenticatedCaller }
+  /** `namespaces`: every namespace the static token is valid for. */
+  | { type: "static"; caller: AuthenticatedCaller; namespaces: string[] }
   /** Not a static token: the namespace resolves the hash. */
   | { type: "issued"; tokenHash: string };
 
@@ -74,7 +75,7 @@ export async function authenticate(headers: Headers, env: Env, namespace: string
   if (!grant.namespaces.includes(namespace)) {
     return { ok: false, response: errorResponse(403, "forbidden", "this token is not valid for this namespace") };
   }
-  return { ok: true, credential: { type: "static", caller: grant.caller } };
+  return { ok: true, credential: { type: "static", caller: grant.caller, namespaces: grant.namespaces } };
 }
 
 /**

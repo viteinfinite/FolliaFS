@@ -155,6 +155,15 @@ describe("commit", () => {
     expect(await committed).toEqual({ seq: 4, epoch: 1, files: [], replayed: true });
   });
 
+  it("passes the epoch the base versions were read in", async () => {
+    const [follia, connection] = await connectClient();
+    const committed = follia.commit({ ops: [], epoch: 7, idempotency_key: "k-epoch" });
+    const request = await connection.nextRequest();
+    expect(request).toMatchObject({ op: "commit", epoch: 7, idempotency_key: "k-epoch" });
+    connection.fail(request, { status: "epoch_changed", epoch: 8 });
+    await expect(committed).rejects.toBeInstanceOf(EpochChangedError);
+  });
+
   it("keeps a caller's key and does not retry a server error", async () => {
     const [follia, connection] = await connectClient();
     const committed = follia.commit({ ops: [], idempotency_key: "k-1" });
@@ -162,6 +171,42 @@ describe("commit", () => {
     expect(request.idempotency_key).toBe("k-1");
     connection.fail(request, { status: "conflict", scope: "file", path: "a.md" });
     await expect(committed).rejects.toBeInstanceOf(ConflictError);
+  });
+});
+
+describe("revert", () => {
+  it("sends seq and paths with an idempotency key, and resends it with the same key after a transport failure", async () => {
+    const [follia, connection] = await connectClient();
+    const reverted = follia.revert({ seq: 3, paths: ["a.md"] });
+    const first = await connection.nextRequest();
+    expect(first).toMatchObject({ op: "revert", seq: 3, paths: ["a.md"] });
+    expect(typeof first.idempotency_key).toBe("string");
+
+    const reconnected = server.nextConnection();
+    connection.drop();
+    const second = await (await reconnected).nextRequest();
+    expect(second).toMatchObject({ op: "revert", seq: 3, idempotency_key: first.idempotency_key });
+    (await reconnected).reply(second, { seq: 5, epoch: 1, files: [], reverts_seq: 3 });
+    expect(await reverted).toEqual({ seq: 5, epoch: 1, files: [], reverts_seq: 3 });
+  });
+});
+
+describe("onConnectionChange", () => {
+  it("reports a lost connection and the reconnect, not the first connection", async () => {
+    const changes: boolean[] = [];
+    const connection = server.nextConnection();
+    client = await connect({
+      url: server.url,
+      namespace: "demo",
+      token: "t",
+      reconnect: { initialDelayMs: 5, maxDelayMs: 20 },
+      onConnectionChange: (connected) => changes.push(connected),
+    });
+    expect(changes).toEqual([]);
+    const reconnected = server.nextConnection();
+    (await connection).drop();
+    await reconnected;
+    await vi.waitFor(() => expect(changes).toEqual([false, true]));
   });
 });
 

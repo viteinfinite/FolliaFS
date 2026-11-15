@@ -142,11 +142,14 @@ wait_for_line() {
 
 # --- build ---------------------------------------------------------------------
 
-echo "Building the CLI, the WASM core and the TS client..."
+echo "Building the CLI, the WASM core, the TS client and the editor UI..."
 cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p follia-cli
 FOLLIA="$ROOT/target/debug/follia"
 (cd "$ROOT/worker" && pnpm --silent build:wasm >/dev/null 2>&1)
 (cd "$ROOT/packages/client-ts" && pnpm install --frozen-lockfile --silent >/dev/null && pnpm --silent build >/dev/null)
+# The Worker serves the editor UI's build as its static assets: wrangler
+# needs the folder to exist.
+(cd "$ROOT/packages/editor-ui" && pnpm install --frozen-lockfile --silent >/dev/null && pnpm --silent build >/dev/null)
 
 # --- scenario ------------------------------------------------------------------
 

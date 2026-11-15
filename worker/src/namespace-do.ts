@@ -190,6 +190,24 @@ export class NamespaceDO extends DurableObject<Env> {
     return this.store.epoch();
   }
 
+  /** True once the namespace was created. */
+  async exists(): Promise<boolean> {
+    return this.created;
+  }
+
+  /**
+   * The caller of an issued token, from the hash the Worker computed, or
+   * null when the token is unknown, expired or revoked (or the namespace
+   * was never created). Used by `GET /v1/ns/:ns/_whoami`.
+   */
+  async resolveToken(tokenHash: string): Promise<AuthenticatedCaller | null> {
+    if (!this.created) {
+      return null;
+    }
+    const resolution = resolveIssuedToken(this.ctx.storage.sql, tokenHash, Date.now());
+    return resolution.ok ? resolution.caller : null;
+  }
+
   // -- web serving (src/site/): public, read-only lookups ------------------
 
   /**

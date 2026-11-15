@@ -76,6 +76,24 @@ export interface CommitRequest {
   message?: string;
   /** Generated when absent; reuse the same key only to retry the same commit. */
   idempotency_key?: string;
+  /**
+   * The epoch the commit's base versions were read in. When the namespace
+   * has moved to another epoch since (a restore), the commit fails with
+   * `epoch_changed` instead of being checked against versions of the new one.
+   */
+  epoch?: number;
+}
+
+/** Undo one commit with a new commit (`revert`). */
+export interface RevertRequest {
+  seq: number;
+  /** Only undo these paths of the commit (default: all it changed). */
+  paths?: string[];
+  message?: string;
+  /** Generated when absent; reuse the same key only to retry the same revert. */
+  idempotency_key?: string;
+  /** As for a commit: fail with `epoch_changed` if the namespace moved to another epoch. */
+  epoch?: number;
 }
 
 export interface CommittedFile {

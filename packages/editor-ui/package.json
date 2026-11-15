@@ -1,0 +1,19 @@
+{
+  "name": "@follia/editor-ui",
+  "version": "0.1.0",
+  "description": "Follia editing UI (plain mode): a static app served by the Worker under /ui/ on its editor host.",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12"
+  }
+}

@@ -25,11 +25,16 @@ const SUB_NAMESPACES = Array.from({ length: 24 }, (_, index) => `sub-${index + 1
 // gets its own, since pruning and leases are namespace-wide.
 const CP10_NAMESPACES = Array.from({ length: 48 }, (_, index) => `cp10-${index + 1}`);
 
+// Namespaces of test/editor.test.ts (the editing UI and `_whoami`): each test
+// that creates files or tokens gets its own.
+const UI_NAMESPACES = Array.from({ length: 6 }, (_, index) => `ui-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,
 // `epoch-*` for epoch changes, `site-*` for web serving, `audit-*` for the
 // audit ops, `cp8-*` for tokens, path scopes, validation and creation,
-// `sub-*` for the change stream, `cp10-*` for leases, rebase and pruning.
+// `sub-*` for the change stream, `cp10-*` for leases, rebase and pruning,
+// `ui-*` for the editing UI.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
@@ -60,6 +65,7 @@ const TEST_TOKENS = {
       ...CP8_NAMESPACES,
       ...SUB_NAMESPACES,
       ...CP10_NAMESPACES,
+      ...UI_NAMESPACES,
     ],
   },
   "test-reader-token": {
@@ -82,6 +88,7 @@ const TEST_TOKENS = {
       ...CP8_NAMESPACES,
       ...SUB_NAMESPACES,
       ...CP10_NAMESPACES,
+      ...UI_NAMESPACES,
     ],
   },
   "test-other-token": {
