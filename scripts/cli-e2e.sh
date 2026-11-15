@@ -2,14 +2,16 @@
 # End-to-end checks of the `follia` CLI against a running worker.
 #
 # Usage, with `pnpm dev` running in worker/ and worker/.dev.vars copied from
-# the example (dev-agent-token, dev-human-token, dev-reader-token):
+# the example (dev-agent-token, dev-human-token, dev-reader-token,
+# dev-admin-token):
 #
 #   scripts/cli-e2e.sh
 #
 # Environment: FOLLIA_URL (default ws://localhost:8787), FOLLIA_NS (default
-# demo), AGENT_TOKEN, HUMAN_TOKEN, READER_TOKEN (default: the example tokens).
-# Every run writes under its own `cli-e2e-<time>-<pid>/` folder and uses
-# fresh session files for an agent and a human, so it can be rerun.
+# demo), AGENT_TOKEN, HUMAN_TOKEN, READER_TOKEN, ADMIN_TOKEN (default: the
+# example tokens). Every run writes under its own `cli-e2e-<time>-<pid>/`
+# folder and uses fresh session files for an agent and a human, so it can be
+# rerun. The last scenario bumps the namespace's epoch (a simulated restore).
 # Prints one PASS/FAIL line per scenario; exits non-zero if any failed.
 
 set -euo pipefail
@@ -20,8 +22,10 @@ export FOLLIA_NS="${FOLLIA_NS:-demo}"
 AGENT_TOKEN="${AGENT_TOKEN:-dev-agent-token}"
 HUMAN_TOKEN="${HUMAN_TOKEN:-dev-human-token}"
 READER_TOKEN="${READER_TOKEN:-dev-reader-token}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-dev-admin-token}"
 
-HEALTH_URL="${FOLLIA_URL/#ws/http}/health"
+HTTP_URL="${FOLLIA_URL/#ws/http}"
+HEALTH_URL="$HTTP_URL/health"
 if ! curl -sf "$HEALTH_URL" >/dev/null; then
   echo "No server at $FOLLIA_URL: start it with \`pnpm dev\` in worker/." >&2
   exit 1
@@ -42,6 +46,17 @@ agent() { FOLLIA_TOKEN="$AGENT_TOKEN" FOLLIA_SESSION="$AGENT_SESSION" "$FOLLIA" 
 human() { FOLLIA_TOKEN="$HUMAN_TOKEN" FOLLIA_SESSION="$HUMAN_SESSION" "$FOLLIA" "$@"; }
 reader() { FOLLIA_TOKEN="$READER_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
 stranger() { FOLLIA_TOKEN="not-a-token" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
+# A script: the agent's token, no session file.
+script() { FOLLIA_TOKEN="$AGENT_TOKEN" FOLLIA_SESSION="" "$FOLLIA" "$@"; }
+
+# bump_epoch TOKEN: POST to the admin route; sets OUT (body) and CODE (HTTP status).
+bump_epoch() {
+  OUT="$(curl -s -o "$WORK/bump.json" -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $1" "$HTTP_URL/v1/ns/$FOLLIA_NS/_admin/bump-epoch")"
+  CODE="$OUT"
+  OUT="$(cat "$WORK/bump.json")"
+  ERR=""
+}
 
 # run CMD...: runs a command without stopping the script; sets OUT (stdout),
 # ERR (stderr) and CODE (exit code). Stdin is passed through.
@@ -106,10 +121,11 @@ done_scenario() {
   fi
 }
 
-# read_raw WHO PATH: `follia read --raw` into $WORK/raw.out and $WORK/raw.err.
+# read_raw WHO ARGS...: `follia read --raw ARGS` into $WORK/raw.out and
+# $WORK/raw.err; OUT is the stderr header.
 read_raw() {
   set +e
-  "$1" read --raw "$2" >"$WORK/raw.out" 2>"$WORK/raw.err"
+  "$1" read --raw "${@:2}" >"$WORK/raw.out" 2>"$WORK/raw.err"
   CODE=$?
   set -e
   OUT="$(cat "$WORK/raw.err")"
@@ -275,6 +291,8 @@ check "stale commit exit" "$CODE" 3
 check "conflict path" "$(jget "$OUT" path)" "$CATALOG"
 check "conflict expected" "$(jget "$OUT" expected)" 1
 check "conflict current_version" "$(jget "$OUT" current_version)" 2
+check "read set cleared after the conflict" "$(jget "$(cat "$AGENT_SESSION")" read_set files)" "{}"
+check "seen kept after the conflict" "$(jget "$(cat "$AGENT_SESSION")" seen "$CATALOG")" 1
 run agent read "$PRICES" "$COFFEE" "$CATALOG"
 check "prices unchanged" "$(jget "$OUT" files 0 version)" 1
 check "coffee not created" "$(jget "$OUT" files 1 status)" not_found
@@ -320,6 +338,112 @@ run agent patch "$PRICES" <<'EOF'
 EOF
 check "patch exit" "$CODE" 0
 check "patch version" "$(jget "$OUT" files 0 version)" 2
+done_scenario
+
+# --- Idempotency: a retried commit lands once ----------------------------------
+
+scenario "same --idempotency-key and payload replays; a different payload exits 4"
+KEYED="$RUN/data/keyed.md"
+KEY="$RUN-keyed-write"
+KEYED_COMMIT="{\"ops\": [{\"op\": \"write\", \"path\": \"$KEYED\", \"content\": \"keyed\\n\", \"expect\": \"absent\"}], \"message\": \"keyed write\"}"
+run script list "$RUN"
+HEAD_BEFORE="$(jget "$OUT" head_seq)"
+run script commit --idempotency-key "$KEY" <<<"$KEYED_COMMIT"
+check "first commit exit" "$CODE" 0
+check "first commit seq" "$(jget "$OUT" seq)" "$((HEAD_BEFORE + 1))"
+check "first commit not replayed" "$(jget "$OUT" replayed)" null
+run script commit --idempotency-key "$KEY" <<<"$KEYED_COMMIT"
+check "retry exit" "$CODE" 0
+check "retry replayed" "$(jget "$OUT" replayed)" true
+check "retry has the same seq" "$(jget "$OUT" seq)" "$((HEAD_BEFORE + 1))"
+run script list "$RUN"
+check "head_seq moved once" "$(jget "$OUT" head_seq)" "$((HEAD_BEFORE + 1))"
+run script commit --idempotency-key "$KEY" <<<"${KEYED_COMMIT/keyed write/another message}"
+check "different payload exit" "$CODE" 4
+check "different payload status" "$(jget "$OUT" status)" invalid
+check "different payload detail" "$(jget "$OUT" details 0)" idempotency_key_reused
+done_scenario
+
+# --- Snapshot, conditional and delta reads --------------------------------------
+
+scenario "read --at-seq returns the old content and records nothing"
+SNAP="$RUN/notes/snapshot.md"
+run agent write --create "$SNAP" <<<"first version"
+SNAP_SEQ="$(jget "$OUT" seq)"
+run agent edit "$SNAP" --old "first version" --new "second version"
+check "edit version" "$(jget "$OUT" files 0 version)" 2
+run agent read --at-seq "$SNAP_SEQ" "$SNAP"
+check "snapshot exit" "$CODE" 0
+check "snapshot at_seq" "$(jget "$OUT" at_seq)" "$SNAP_SEQ"
+check "snapshot version" "$(jget "$OUT" files 0 version)" 1
+check "snapshot content" "$(jget "$OUT" files 0 content)" "first version"
+check "session still at v2" "$(jget "$(cat "$AGENT_SESSION")" seen "$SNAP")" 2
+check "snapshot not in the read set" "$(jget "$(cat "$AGENT_SESSION")" read_set files "$SNAP")" null
+run agent read --at-seq 999999999 "$SNAP"
+check "at_seq beyond head exit" "$CODE" 4
+done_scenario
+
+scenario "read --if-hash answers not_modified without content"
+run agent read "$SNAP"
+SNAP_HASH="$(jget "$OUT" files 0 content_hash)"
+run agent read --if-hash "$SNAP_HASH" "$SNAP"
+check "exit" "$CODE" 0
+check "status" "$(jget "$OUT" files 0 status)" not_modified
+check "version" "$(jget "$OUT" files 0 version)" 2
+check "no content" "$(jget "$OUT" files 0 content)" null
+run agent read --if-hash "0000" "$SNAP"
+check "stale hash gives content" "$(jget "$OUT" files 0 content)" "second version"
+done_scenario
+
+scenario "read --since on a small edit to a large file returns a diff"
+LARGE="$RUN/talks/large.md"
+for i in $(seq 1 60); do echo "Line $i of a long talk about files and agents."; done >"$WORK/large.md"
+run agent write --create "$LARGE" <"$WORK/large.md"
+run human read "$LARGE"
+run human edit "$LARGE" --old "Line 30 of a long talk" --new "Line thirty of a long talk"
+check "human edit version" "$(jget "$OUT" files 0 version)" 2
+run agent read --since 1 "$LARGE"
+check "delta exit" "$CODE" 0
+check "delta base_version" "$(jget "$OUT" files 0 base_version)" 1
+check "delta version" "$(jget "$OUT" files 0 version)" 2
+check "delta has no content" "$(jget "$OUT" files 0 content)" null
+check_contains "delta diff" "$(jget "$OUT" files 0 diff)" "+Line thirty of a long talk"
+check "session saw v2" "$(jget "$(cat "$AGENT_SESSION")" seen "$LARGE")" 2
+read_raw agent --since 1 "$LARGE"
+check "raw delta exit" "$CODE" 0
+check "raw delta kind" "$(jget "$OUT" kind)" delta
+check_contains "raw delta body" "$(cat "$WORK/raw.out")" "-Line 30 of a long talk"
+run agent read --since 2 "$LARGE"
+check "since current is not_modified" "$(jget "$OUT" files 0 status)" not_modified
+done_scenario
+
+# --- Epochs: a restore resets every session -------------------------------------
+
+scenario "bump-epoch is admin only; afterwards the CLI exits 3 with epoch_changed and resets the session"
+bump_epoch "$HUMAN_TOKEN"
+check "non-admin bump status" "$CODE" 403
+check "non-admin bump body" "$(jget "$OUT" status)" forbidden
+EPOCH_BEFORE="$(jget "$(cat "$AGENT_SESSION")" epoch)"
+bump_epoch "$ADMIN_TOKEN"
+check "admin bump status" "$CODE" 200
+NEW_EPOCH="$(jget "$OUT" epoch)"
+check "epoch moved by one" "$NEW_EPOCH" "$((EPOCH_BEFORE + 1))"
+run agent read "$TALK"
+check "read after bump exit" "$CODE" 3
+check "status" "$(jget "$OUT" status)" epoch_changed
+check "epoch" "$(jget "$OUT" epoch)" "$NEW_EPOCH"
+check_contains "hint" "$ERR" "namespace was restored; read again"
+SESSION_JSON="$(cat "$AGENT_SESSION")"
+check "session epoch" "$(jget "$SESSION_JSON" epoch)" "$NEW_EPOCH"
+check "session seen reset" "$(jget "$SESSION_JSON" seen)" "{}"
+check "session read set reset" "$(jget "$SESSION_JSON" read_set files)" "{}"
+check "session namespace kept" "$(jget "$SESSION_JSON" namespace)" "$FOLLIA_NS"
+run agent edit "$TALK" --old "Agents and people" --new "Agents and humans"
+check "write without re-reading exits 4" "$CODE" 4
+run agent read "$TALK"
+check "read again exit" "$CODE" 0
+run agent edit "$TALK" --old "Agents and people" --new "Agents and humans"
+check "edit after re-read exit" "$CODE" 0
 done_scenario
 
 if ((FAILED)); then

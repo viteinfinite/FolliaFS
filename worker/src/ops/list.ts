@@ -13,6 +13,7 @@ export interface ListResult {
   membership_seq: number;
   content_seq: number;
   head_seq: number;
+  epoch: number;
 }
 
 export function list(store: NamespaceStore, args: Record<string, unknown>): ListResult {
@@ -31,5 +32,6 @@ export function list(store: NamespaceStore, args: Record<string, unknown>): List
     membership_seq: seqs.membership_seq,
     content_seq: seqs.content_seq,
     head_seq: store.headSeq(),
+    epoch: store.epoch(),
   };
 }

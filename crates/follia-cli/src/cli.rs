@@ -99,10 +99,26 @@ pub struct ReadArgs {
     #[arg(required = true)]
     pub paths: Vec<String>,
 
-    /// Print the content of one file as is on stdout, and its
-    /// {path, version, content_hash} as one JSON line on stderr.
+    /// Print the content of one file as is on stdout (or its diff, with
+    /// --since), and its {path, version, content_hash, kind} as one JSON
+    /// line on stderr; kind is content, delta or not_modified.
     #[arg(long)]
     pub raw: bool,
+
+    /// Read the files as of commit N (a snapshot). Records nothing in the
+    /// session: it is history, not the current state.
+    #[arg(long, value_name = "N", conflicts_with_all = ["if_hash", "since"])]
+    pub at_seq: Option<u64>,
+
+    /// One path: answer not_modified, without content, if its content still
+    /// has hash H.
+    #[arg(long, value_name = "H")]
+    pub if_hash: Option<String>,
+
+    /// One path: answer with a diff from version V when it is small, or
+    /// not_modified if the file is still at V.
+    #[arg(long, value_name = "V")]
+    pub since: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -205,6 +221,13 @@ pub struct RmArgs {
 pub struct CommitArgs {
     #[command(flatten)]
     pub flags: CommitFlags,
+
+    /// Idempotency key for this commit (1 to 128 printable ASCII characters;
+    /// default: a fresh random one). Rerunning the same commit with the same
+    /// key returns the first result with "replayed": true instead of
+    /// committing twice.
+    #[arg(long, value_name = "K")]
+    pub idempotency_key: Option<String>,
 }
 
 /// `--expect`: a version number or `absent`.
@@ -249,9 +272,21 @@ mod tests {
     }
 
     #[test]
+    fn at_seq_conflicts_with_conditions() {
+        assert!(Cli::try_parse_from(["follia", "read", "a.md", "--at-seq", "3"]).is_ok());
+        for flag in [["--if-hash", "h"], ["--since", "2"]] {
+            let parsed =
+                Cli::try_parse_from(["follia", "read", "a.md", "--at-seq", "3", flag[0], flag[1]]);
+            assert!(parsed.is_err(), "{flag:?}");
+        }
+    }
+
+    #[test]
     fn help_documents_exit_codes() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("3  conflict"));
+        assert!(help.contains("epoch_changed"));
+        assert!(help.contains("snapshot_expired"));
         assert!(help.contains("5  forbidden"));
     }
 }

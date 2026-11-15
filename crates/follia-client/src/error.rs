@@ -11,6 +11,10 @@ pub enum ErrorStatus {
     Forbidden,
     TooLarge,
     MatchCount,
+    /// The namespace moved to a new epoch (it was restored): read again.
+    EpochChanged,
+    /// A snapshot read asked for history that no longer exists.
+    SnapshotExpired,
     Internal,
     /// A status this client does not know yet, kept verbatim.
     Other(String),
@@ -25,6 +29,8 @@ impl ErrorStatus {
             "forbidden" => ErrorStatus::Forbidden,
             "too_large" => ErrorStatus::TooLarge,
             "match_count" => ErrorStatus::MatchCount,
+            "epoch_changed" => ErrorStatus::EpochChanged,
+            "snapshot_expired" => ErrorStatus::SnapshotExpired,
             "internal" => ErrorStatus::Internal,
             other => ErrorStatus::Other(other.to_string()),
         }
@@ -48,6 +54,12 @@ impl ServerError {
             .map(ErrorStatus::parse)
             .unwrap_or(ErrorStatus::Other(String::new()));
         ServerError { status, body }
+    }
+
+    /// The `epoch_changed` error a client reports when it learns of a new
+    /// epoch (from the server's `epoch_changed` frame or a `hello`).
+    pub fn epoch_changed(epoch: u64) -> ServerError {
+        ServerError::from_body(serde_json::json!({ "status": "epoch_changed", "epoch": epoch }))
     }
 }
 

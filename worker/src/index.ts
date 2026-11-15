@@ -1,8 +1,10 @@
 // Worker entry point: authenticates requests and routes them to the
 // namespace Durable Objects.
 
-import { authenticate, CALLER_HEADER, errorResponse, offeredProtocols, PROTOCOL } from "./auth";
+import { authenticate, CALLER_HEADER, errorResponse, NAMESPACE_HEADER, offeredProtocols, PROTOCOL } from "./auth";
+import { controlPlane } from "./control-do";
 
+export { ControlDO } from "./control-do";
 export { NamespaceDO } from "./namespace-do";
 
 /** Namespace names: lowercase letters, digits and `-`, 1 to 63 characters. */
@@ -10,6 +12,7 @@ const NAMESPACE_NAME = /^[a-z0-9-]{1,63}$/;
 
 const INFO_ROUTE = /^\/v1\/ns\/([^/]+)\/_info$/;
 const SOCKET_ROUTE = /^\/v1\/ns\/([^/]+)\/ws$/;
+const BUMP_EPOCH_ROUTE = /^\/v1\/ns\/([^/]+)\/_admin\/bump-epoch$/;
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -27,6 +30,11 @@ export default {
     const socketMatch = SOCKET_ROUTE.exec(url.pathname);
     if (request.method === "GET" && socketMatch !== null) {
       return openSocket(request, env, socketMatch[1]);
+    }
+
+    const bumpMatch = BUMP_EPOCH_ROUTE.exec(url.pathname);
+    if (request.method === "POST" && bumpMatch !== null) {
+      return bumpEpoch(request, env, bumpMatch[1]);
     }
 
     return json({ status: "not_found" }, 404);
@@ -68,12 +76,39 @@ async function openSocket(request: Request, env: Env, namespace: string): Promis
     return auth.response;
   }
 
-  const headers = new Headers({ Upgrade: "websocket", [CALLER_HEADER]: JSON.stringify(auth.caller) });
+  const headers = new Headers({
+    Upgrade: "websocket",
+    [CALLER_HEADER]: JSON.stringify(auth.caller),
+    [NAMESPACE_HEADER]: namespace,
+  });
   if (protocols.length > 0) {
     headers.set("Sec-WebSocket-Protocol", PROTOCOL);
   }
   const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
   return stub.fetch(new Request("https://namespace.internal/ws", { headers }));
+}
+
+/**
+ * `POST /v1/ns/:ns/_admin/bump-epoch`: moves a namespace to a new epoch, as
+ * a point-in-time restore would (contract point 11), so clients can be
+ * tested against it. Needs an admin token for the namespace. The namespace
+ * adopts the new epoch before the response is sent.
+ */
+async function bumpEpoch(request: Request, env: Env, namespace: string): Promise<Response> {
+  if (!NAMESPACE_NAME.test(namespace)) {
+    return invalidNamespace();
+  }
+  const auth = await authenticate(request.headers, env, namespace);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  if (!auth.caller.admin) {
+    return errorResponse(403, "forbidden", "bumping an epoch needs an admin token");
+  }
+  const epoch = await controlPlane(env).bumpEpoch(namespace);
+  const stub = env.NAMESPACE.get(env.NAMESPACE.idFromName(namespace));
+  await stub.checkEpoch(namespace);
+  return json({ namespace, epoch });
 }
 
 function invalidNamespace(): Response {

@@ -8,6 +8,7 @@
 use follia_core::{Caller, CommitInput, FolliaError, Limits, StateView};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::{Map, Value};
 use wasm_bindgen::prelude::{wasm_bindgen, JsError};
 
 /// The result envelope returned to JavaScript.
@@ -136,6 +137,46 @@ fn evaluate_commit_json(
     follia_core::evaluate_commit(&input, &state, &caller, &limits.unwrap_or_default())
 }
 
+/// The payload hash of a commit, for idempotency (contract point 10).
+/// Returns `{"ok": "<hex>"}` or `{"err": <FolliaError>}`.
+///
+/// The input is parsed into a `CommitInput` (ops, reads, folders, message)
+/// and serialized again with every object's keys sorted, so the hash does not
+/// depend on how the client ordered its JSON keys or on fields the commit
+/// ignores. The hash is the SHA-256 hex of that canonical JSON.
+#[wasm_bindgen]
+pub fn commit_payload_hash(input_json: &str) -> String {
+    Envelope::from_result(commit_payload_hash_json(input_json)).to_json()
+}
+
+fn commit_payload_hash_json(input_json: &str) -> Result<String, FolliaError> {
+    let input: CommitInput = parse_arg("input", input_json)?;
+    let value = serde_json::to_value(&input).map_err(|error| FolliaError::Invalid {
+        message: "input could not be serialized".to_string(),
+        details: vec![error.to_string()],
+    })?;
+    Ok(follia_core::content_hash(&sort_keys(value).to_string()))
+}
+
+/// The same JSON value with the keys of every object in sorted order. Struct
+/// fields already serialize in a fixed order; this also covers free-form
+/// values such as JSON Patch operations, which keep the client's key order.
+fn sort_keys(value: Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<(String, Value)> = object.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let sorted: Map<String, Value> = entries
+                .into_iter()
+                .map(|(key, value)| (key, sort_keys(value)))
+                .collect();
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_keys).collect()),
+        other => other,
+    }
+}
+
 /// Unified diff from `old` to `new` with three lines of context; empty when equal.
 #[wasm_bindgen]
 pub fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &str) -> String {
@@ -223,6 +264,45 @@ mod tests {
         assert_eq!(
             out["err"]["message"],
             "caller is not valid JSON for its type"
+        );
+    }
+
+    fn payload_hash(input: &str) -> Value {
+        parse(&commit_payload_hash(input))
+    }
+
+    #[test]
+    fn payload_hash_ignores_key_order() {
+        let first = r#"{"ops":[{"op":"patch","path":"a.json","expect":1,"ops":[{"op":"add","path":"/x","value":{"b":1,"a":2}}]}],"message":"m"}"#;
+        let second = r#"{"message":"m","ops":[{"expect":1,"ops":[{"value":{"a":2,"b":1},"path":"/x","op":"add"}],"path":"a.json","op":"patch"}]}"#;
+        let hash = payload_hash(first);
+        assert_eq!(hash["ok"].as_str().unwrap().len(), 64);
+        assert_eq!(hash, payload_hash(second));
+    }
+
+    #[test]
+    fn payload_hash_covers_ops_reads_folders_and_message() {
+        let base = r#"{"ops":[{"op":"write","path":"a.md","content":"x","expect":"absent"}]}"#;
+        let variants = [
+            r#"{"ops":[{"op":"write","path":"a.md","content":"y","expect":"absent"}]}"#,
+            r#"{"ops":[{"op":"write","path":"a.md","content":"x","expect":"absent"}],"reads":[{"path":"b.md","version":1}]}"#,
+            r#"{"ops":[{"op":"write","path":"a.md","content":"x","expect":"absent"}],"folders":[{"prefix":"t/","membership_seq":1}]}"#,
+            r#"{"ops":[{"op":"write","path":"a.md","content":"x","expect":"absent"}],"message":"m"}"#,
+        ];
+        for variant in variants {
+            assert_ne!(payload_hash(base), payload_hash(variant), "{variant}");
+        }
+        // Defaults are part of the canonical form: omitting them changes nothing.
+        let explicit = r#"{"ops":[{"op":"write","path":"a.md","content":"x","expect":"absent"}],"reads":[],"folders":[],"message":""}"#;
+        assert_eq!(payload_hash(base), payload_hash(explicit));
+    }
+
+    #[test]
+    fn payload_hash_of_bad_input_is_invalid() {
+        assert_eq!(payload_hash("{")["err"]["status"], "invalid");
+        assert_eq!(
+            payload_hash(r#"{"ops":[{"op":"nope"}]}"#)["err"]["status"],
+            "invalid"
         );
     }
 

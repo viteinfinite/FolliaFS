@@ -20,3 +20,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "net"] }
+tokio-tungstenite = "0.30"

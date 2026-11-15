@@ -45,8 +45,35 @@ export interface InternalError {
   message: string;
 }
 
-/** The `error` of a response: a core error, possibly enriched, or an internal error. */
-export type ErrorBody = FolliaError | EnrichedFileConflict | EnrichedFolderConflict | InternalError;
+/**
+ * The request was made against an epoch the namespace has left (contract
+ * point 11): the namespace was restored, so the client must read again.
+ */
+export interface EpochChanged {
+  status: "epoch_changed";
+  /** The namespace's current epoch. */
+  epoch: number;
+}
+
+/**
+ * A snapshot read (`at_seq`) asked for history that no longer exists: below
+ * the history floor, or from an older epoch (contract point 8).
+ */
+export interface SnapshotExpired {
+  status: "snapshot_expired";
+  message: string;
+  epoch: number;
+  history_floor_seq: number;
+}
+
+/** The `error` of a response: a core error, possibly enriched, or a protocol-level error. */
+export type ErrorBody =
+  | FolliaError
+  | EnrichedFileConflict
+  | EnrichedFolderConflict
+  | EpochChanged
+  | SnapshotExpired
+  | InternalError;
 
 /**
  * An operation failed with a structured error. Thrown by the operations and

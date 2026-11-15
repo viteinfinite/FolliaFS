@@ -1,6 +1,8 @@
 // `batch { requests }`: several reads and lists in one round trip. Each
-// sub-request succeeds or fails on its own; results keep request order.
+// sub-request succeeds or fails on its own; results keep request order. A
+// sub-request may carry its own `epoch`, checked like a request's.
 
+import { checkRequestEpoch } from "../epoch";
 import { type ErrorBody, invalid, isObject, OpError } from "../protocol";
 import type { NamespaceStore } from "../storage";
 import { list, type ListResult } from "./list";
@@ -28,6 +30,9 @@ export function batch(store: NamespaceStore, args: Record<string, unknown>): Bat
 
 function runOne(store: NamespaceStore, request: unknown): BatchItem {
   try {
+    if (isObject(request)) {
+      checkRequestEpoch(request, store);
+    }
     if (isObject(request) && request.op === "read") {
       return { result: read(store, request) };
     }

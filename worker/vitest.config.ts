@@ -1,22 +1,27 @@
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { defineConfig } from "vitest/config";
 
+// Namespaces whose epoch the tests bump: each epoch test uses its own, so a
+// bump never closes another test's sockets.
+const EPOCH_NAMESPACES = Array.from({ length: 12 }, (_, index) => `epoch-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
-// `demo` and `test` for most tests, `other` to check namespace scoping.
+// `demo` and `test` for most tests, `other` to check namespace scoping,
+// `epoch-*` for epoch changes.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
     kind: "agent",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test"],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
   },
   "test-human-token": {
     identity: "test-human",
     kind: "human",
     admin: false,
     access: "write",
-    namespaces: ["demo", "test"],
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
   },
   "test-reader-token": {
     identity: "test-reader",
@@ -24,6 +29,13 @@ const TEST_TOKENS = {
     admin: false,
     access: "read",
     namespaces: ["demo", "test"],
+  },
+  "test-admin-token": {
+    identity: "test-admin",
+    kind: "human",
+    admin: true,
+    access: "write",
+    namespaces: ["demo", "test", ...EPOCH_NAMESPACES],
   },
   "test-other-token": {
     identity: "other-agent",

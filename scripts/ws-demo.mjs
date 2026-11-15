@@ -38,18 +38,27 @@ class FolliaClient {
     this.nextId = 1;
     this.waiting = new Map();
     socket.addEventListener("message", (event) => {
-      const reply = JSON.parse(event.data);
-      this.waiting.get(reply.id)?.(reply);
-      this.waiting.delete(reply.id);
+      const frame = JSON.parse(event.data);
+      // Frames without an id are server events: `hello` on open, `epoch_changed` before a close.
+      if (frame.id === undefined) {
+        this.epoch = frame.epoch;
+        return;
+      }
+      this.waiting.get(frame.id)?.(frame);
+      this.waiting.delete(frame.id);
     });
   }
 
-  /** Sends one request; resolves with `{ result }` or `{ error }`. */
+  /**
+   * Sends one request; resolves with `{ result }` or `{ error }`. Every commit
+   * carries a fresh idempotency key; a retry would resend the same one.
+   */
   request(op, args) {
     const id = this.nextId++;
+    const request = op === "commit" ? { idempotency_key: crypto.randomUUID(), ...args } : args;
     return new Promise((resolve) => {
       this.waiting.set(id, resolve);
-      this.socket.send(JSON.stringify({ id, op, ...args }));
+      this.socket.send(JSON.stringify({ id, op, ...request }));
     });
   }
 

@@ -1,6 +1,11 @@
 //! The connection: a writer half behind a lock, and a reader task that
 //! routes each reply to the request with the same id. Requests can be
 //! pipelined: callers do not wait for each other's replies.
+//!
+//! The server also sends frames of its own, with an `op` and no `id`:
+//! `hello` when the connection opens (its epoch and head seq), and
+//! `epoch_changed` just before it closes the connection because the
+//! namespace was restored (contract point 11).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -21,7 +27,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::error::{ClientError, ErrorStatus, ServerError};
 use crate::types::{
-    BatchRequest, BatchResult, CommitRequest, CommitResult, ListResult, ReadResult,
+    BatchRequest, BatchResult, CommitRequest, CommitResult, ListResult, ReadRequest, ReadResult,
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -33,6 +39,16 @@ pub struct Client {
     waiters: Arc<Mutex<Waiters>>,
     next_id: AtomicU64,
     reader: JoinHandle<()>,
+    hello: Hello,
+}
+
+/// The `hello` frame the server sends when a connection opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Hello {
+    /// The namespace's epoch.
+    pub epoch: u64,
+    /// The seq of the latest commit.
+    pub head_seq: u64,
 }
 
 /// Requests waiting for their reply, by id. Once the connection is gone,
@@ -41,10 +57,27 @@ pub struct Client {
 struct Waiters {
     by_id: HashMap<u64, oneshot::Sender<Reply>>,
     closed: Option<String>,
+    /// The new epoch, when the server announced one before closing.
+    epoch_changed: Option<u64>,
+    /// Receives the `hello` frame; taken when it arrives.
+    hello: Option<oneshot::Sender<Hello>>,
+}
+
+impl Waiters {
+    /// Why requests fail once the connection closed for `reason`:
+    /// `epoch_changed` when the server announced a new epoch, a transport
+    /// error otherwise.
+    fn closed_error(&self, reason: &str) -> ClientError {
+        match self.epoch_changed {
+            Some(epoch) => ClientError::Server(ServerError::epoch_changed(epoch)),
+            None => ClientError::Transport(reason.to_string()),
+        }
+    }
 }
 
 impl Client {
-    /// Opens `<url>/v1/ns/<namespace>/ws` with `Authorization: Bearer <token>`.
+    /// Opens `<url>/v1/ns/<namespace>/ws` with `Authorization: Bearer <token>`
+    /// and waits for the server's `hello` frame.
     ///
     /// A 401 or 403 on the handshake is a `forbidden` server error; any other
     /// failure is a transport error. The token is never part of an error.
@@ -70,19 +103,42 @@ impl Client {
             .await
             .map_err(handshake_error)?;
         let (sink, stream) = socket.split();
-        let waiters = Arc::new(Mutex::new(Waiters::default()));
+        let (hello_sender, hello_receiver) = oneshot::channel();
+        let waiters = Arc::new(Mutex::new(Waiters {
+            hello: Some(hello_sender),
+            ..Waiters::default()
+        }));
         let reader = tokio::spawn(read_replies(stream, Arc::clone(&waiters)));
+        let Ok(hello) = hello_receiver.await else {
+            return Err(ClientError::Transport(
+                "the connection closed before the server's hello".into(),
+            ));
+        };
         Ok(Client {
             sink: tokio::sync::Mutex::new(sink),
             waiters,
             next_id: AtomicU64::new(1),
             reader,
+            hello,
         })
     }
 
-    /// `read { paths }`: content and version of each path.
-    pub async fn read(&self, paths: &[String]) -> Result<ReadResult, ClientError> {
-        self.typed_request("read", json!({ "paths": paths })).await
+    /// The server's `hello`: the epoch and head seq when the connection opened.
+    pub fn hello(&self) -> Hello {
+        self.hello
+    }
+
+    /// The namespace's epoch when the connection opened.
+    pub fn epoch(&self) -> u64 {
+        self.hello.epoch
+    }
+
+    /// `read { paths, at_seq? }`: content and version of each path, or a
+    /// snapshot, or per-path conditional and delta reads.
+    pub async fn read(&self, request: &ReadRequest) -> Result<ReadResult, ClientError> {
+        let args = serde_json::to_value(request)
+            .map_err(|error| ClientError::Protocol(format!("cannot encode read: {error}")))?;
+        self.typed_request("read", args).await
     }
 
     /// `list { prefix }`: live files under a prefix and the prefix's sequences.
@@ -97,10 +153,23 @@ impl Client {
             .await
     }
 
-    /// `commit { ops, reads, folders, message, idempotency_key }`.
+    /// `commit { ops, reads, folders, message, idempotency_key }`, with the
+    /// request's own idempotency key.
     pub async fn commit(&self, commit: &CommitRequest) -> Result<CommitResult, ClientError> {
-        let args = serde_json::to_value(commit)
+        self.commit_with_key(commit, &commit.idempotency_key).await
+    }
+
+    /// Sends a commit under `idempotency_key`. Sending the same commit with
+    /// the same key again (a retry after a lost reply) returns the original
+    /// result with `replayed: true` instead of committing twice.
+    pub async fn commit_with_key(
+        &self,
+        commit: &CommitRequest,
+        idempotency_key: &str,
+    ) -> Result<CommitResult, ClientError> {
+        let mut args = serde_json::to_value(commit)
             .map_err(|error| ClientError::Protocol(format!("cannot encode commit: {error}")))?;
+        args["idempotency_key"] = json!(idempotency_key);
         self.typed_request("commit", args).await
     }
 
@@ -146,7 +215,7 @@ impl Client {
     fn register(&self, id: u64, sender: oneshot::Sender<Reply>) -> Result<(), ClientError> {
         let mut waiters = self.waiters.lock().unwrap();
         if let Some(reason) = &waiters.closed {
-            return Err(ClientError::Transport(reason.clone()));
+            return Err(waiters.closed_error(reason));
         }
         waiters.by_id.insert(id, sender);
         Ok(())
@@ -173,7 +242,7 @@ impl Drop for Client {
 async fn read_replies(mut stream: SplitStream<Socket>, waiters: Arc<Mutex<Waiters>>) {
     let reason = loop {
         match stream.next().await {
-            Some(Ok(Message::Text(text))) => route_reply(&waiters, text.as_str()),
+            Some(Ok(Message::Text(text))) => handle_frame(&waiters, text.as_str()),
             Some(Ok(Message::Close(_))) | None => {
                 break "connection closed by the server".to_string()
             }
@@ -183,19 +252,25 @@ async fn read_replies(mut stream: SplitStream<Socket>, waiters: Arc<Mutex<Waiter
         }
     };
     let mut waiters = waiters.lock().unwrap();
-    for (_, sender) in waiters.by_id.drain() {
-        let _ = sender.send(Err(ClientError::Transport(reason.clone())));
+    for (_, sender) in std::mem::take(&mut waiters.by_id) {
+        let _ = sender.send(Err(waiters.closed_error(&reason)));
     }
     waiters.closed = Some(reason);
+    // Dropping the sender tells `connect` the hello never came.
+    waiters.hello = None;
 }
 
-/// Hands one reply frame to the request with its id. Frames without a known
-/// id (a reply to an unparseable frame has `id: null`) cannot be routed and
-/// are dropped.
-fn route_reply(waiters: &Mutex<Waiters>, text: &str) {
+/// Handles one frame: a server event (`hello`, `epoch_changed`), or a reply
+/// for the request with its id. Replies without a known id (a reply to an
+/// unparseable frame has `id: null`) cannot be routed and are dropped.
+fn handle_frame(waiters: &Mutex<Waiters>, text: &str) {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return;
     };
+    if frame.get("id").is_none() {
+        handle_event(waiters, frame);
+        return;
+    }
     let Some(id) = frame.get("id").and_then(Value::as_u64) else {
         return;
     };
@@ -203,6 +278,25 @@ fn route_reply(waiters: &Mutex<Waiters>, text: &str) {
         return;
     };
     let _ = sender.send(reply_of(frame));
+}
+
+/// `{"op": "hello", ...}` or `{"op": "epoch_changed", "epoch"}`; other
+/// events are ignored.
+fn handle_event(waiters: &Mutex<Waiters>, frame: Value) {
+    let mut waiters = waiters.lock().unwrap();
+    match frame.get("op").and_then(Value::as_str) {
+        Some("hello") => {
+            if let (Some(sender), Ok(hello)) =
+                (waiters.hello.take(), serde_json::from_value::<Hello>(frame))
+            {
+                let _ = sender.send(hello);
+            }
+        }
+        Some("epoch_changed") => {
+            waiters.epoch_changed = frame.get("epoch").and_then(Value::as_u64);
+        }
+        _ => {}
+    }
 }
 
 /// `{ id, result }` or `{ id, error }`.
@@ -257,6 +351,7 @@ mod tests {
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_hello(&mut socket, 1).await;
             let mut requests = Vec::new();
             while requests.len() < count {
                 if let Some(Ok(Message::Text(text))) = socket.next().await {
@@ -306,6 +401,7 @@ mod tests {
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_hello(&mut socket, 1).await;
             let _ = socket.next().await;
             socket.close(None).await.unwrap();
         });
@@ -314,6 +410,65 @@ mod tests {
         assert!(matches!(reply, Err(ClientError::Transport(_))));
         let after = client.request("read", json!({})).await;
         assert!(matches!(after, Err(ClientError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn hello_is_captured() {
+        let url = reversing_server(0).await;
+        let client = Client::connect(&url, "test", "token").await.unwrap();
+        assert_eq!(client.epoch(), 1);
+        assert_eq!(
+            client.hello(),
+            Hello {
+                epoch: 1,
+                head_seq: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn epoch_changed_fails_waiting_and_later_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            send_hello(&mut socket, 1).await;
+            let _ = socket.next().await;
+            let notice = json!({"op": "epoch_changed", "epoch": 2}).to_string();
+            socket.send(Message::text(notice)).await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let client = Client::connect(&url, "test", "token").await.unwrap();
+        for _ in 0..2 {
+            match client.request("read", json!({})).await {
+                Err(ClientError::Server(error)) => {
+                    assert_eq!(error.status, ErrorStatus::EpochChanged);
+                    assert_eq!(error.body["epoch"], 2);
+                }
+                other => panic!("expected epoch_changed, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_fails_without_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            socket.close(None).await.unwrap();
+        });
+        assert!(matches!(
+            Client::connect(&url, "test", "token").await,
+            Err(ClientError::Transport(_))
+        ));
+    }
+
+    async fn send_hello(socket: &mut WebSocketStream<TcpStream>, epoch: u64) {
+        let hello = json!({"op": "hello", "epoch": epoch, "head_seq": 0}).to_string();
+        socket.send(Message::text(hello)).await.unwrap();
     }
 
     #[test]

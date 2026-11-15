@@ -3,21 +3,31 @@
 //! next commit relies on.
 //!
 //! ```json
-//! { "url": "ws://localhost:8787", "namespace": "demo",
+//! { "url": "ws://localhost:8787", "namespace": "demo", "epoch": 1,
 //!   "seen": { "talks/a.md": 3, "talks/new.md": "absent" },
 //!   "read_set": { "files": { "talks/a.md": 3 },
 //!                 "folders": { "talks/": { "membership_seq": 7, "content_seq": 9 } } } }
 //! ```
 //!
-//! - `read` records each file in `seen` and in the read set (`not_found` is
-//!   `absent`). `list` adds only the folder to the read set: a listing shows
-//!   no content, so listed files are not "seen".
+//! - `read` records each file in `seen` and in the read set at the version
+//!   it returned (`not_found` is `absent`): full content, a diff (`--since`:
+//!   the model saw the change) and `not_modified` (`--if-hash`, `--since`:
+//!   what the model has is current) alike. A snapshot read (`--at-seq`)
+//!   records nothing: it shows history, not the current state. `list` adds
+//!   only the folder to the read set: a listing shows no content, so listed
+//!   files are not "seen".
 //! - A write's `expect` comes from `--expect`, else `--create` (absent), else
 //!   `seen`. It is never fetched from the server.
 //! - A commit carries the read set as `reads` and `folders` (membership),
 //!   minus the paths it writes. On success, `seen` takes the new versions
-//!   (deleted paths become `absent`) and the read set is cleared. On any
-//!   error the file is left as it was, so the agent must read again.
+//!   (deleted paths become `absent`) and the read set is cleared. On a
+//!   conflict the read set is cleared too (something in it is stale; the
+//!   agent reads what it needs again) and `seen` is kept. On any other
+//!   error the file is left as it was.
+//! - `epoch` is the namespace epoch the versions belong to, from the
+//!   server's `hello`. When the server reports another epoch (the namespace
+//!   was restored), `seen` and the read set are reset: none of those
+//!   versions can be trusted any more.
 //!
 //! The file is locked (an exclusive lock on a sibling `.lock` file) for the
 //! whole command, so commands of one session run one after the other, and
@@ -45,6 +55,10 @@ const READ_FIRST_HINT: &str = "read the file first (or use --create / --expect)"
 pub struct SessionState {
     pub url: String,
     pub namespace: String,
+    /// The namespace epoch `seen` and `read_set` belong to; None until the
+    /// first connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     /// The version of each file as last seen by the model, by normalized path.
     #[serde(default)]
     pub seen: BTreeMap<String, Expect>,
@@ -82,11 +96,36 @@ impl SessionState {
         self.url == url && self.namespace == namespace
     }
 
-    /// After `read`: every returned file is seen and in the read set.
+    /// Compares the server's epoch with the one this session's versions
+    /// belong to; a session without one takes the server's. False when they
+    /// differ: the namespace was restored.
+    pub fn epoch_matches(&mut self, epoch: u64) -> bool {
+        match self.epoch {
+            Some(known) => known == epoch,
+            None => {
+                self.epoch = Some(epoch);
+                true
+            }
+        }
+    }
+
+    /// After an epoch change: every version this session saw or relied on
+    /// belonged to the old epoch, so all of it is forgotten. The connection
+    /// settings stay.
+    pub fn reset_for_epoch(&mut self, epoch: Option<u64>) {
+        self.epoch = epoch;
+        self.seen.clear();
+        self.read_set = ReadSet::default();
+    }
+
+    /// After a current (non-snapshot) `read`: every returned file is seen
+    /// and in the read set, at the version the server returned.
     pub fn record_read(&mut self, result: &ReadResult) {
         for file in &result.files {
             let version = match file {
-                ReadFile::Live { version, .. } => Expect::Version(*version),
+                ReadFile::Live { version, .. }
+                | ReadFile::Delta { version, .. }
+                | ReadFile::NotModified { version, .. } => Expect::Version(*version),
                 ReadFile::Missing { .. } => Expect::Absent,
             };
             self.seen.insert(file.path().to_string(), version);
@@ -121,6 +160,13 @@ impl SessionState {
         if read_set_attached {
             self.read_set = ReadSet::default();
         }
+    }
+
+    /// After a commit failed with a conflict: something the read set relied
+    /// on is stale, so it is cleared; the agent reads again what it needs.
+    /// `seen` is kept: it still says which versions the model saw.
+    pub fn record_conflict(&mut self) {
+        self.read_set = ReadSet::default();
     }
 
     /// The base version of a single-path write: `explicit` (from `--expect`
@@ -396,7 +442,7 @@ mod tests {
         serde_json::from_value(json!({
             "prefix": prefix,
             "entries": [{"path": format!("{prefix}x.md"), "version": 4, "size": 1, "content_hash": "h"}],
-            "membership_seq": membership_seq, "content_seq": content_seq, "head_seq": 20
+            "membership_seq": membership_seq, "content_seq": content_seq, "head_seq": 20, "epoch": 1
         }))
         .unwrap()
     }
@@ -421,7 +467,7 @@ mod tests {
     #[test]
     fn read_records_seen_and_read_set() {
         let mut state = state();
-        state.record_read(&read_result(json!({"files": [
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
             {"path": "a.md", "version": 3, "content_hash": "h", "content": "x"},
             {"path": "gone.md", "status": "not_found", "version": 5},
             {"path": "new.md", "status": "not_found"}
@@ -430,6 +476,62 @@ mod tests {
         assert_eq!(state.seen["gone.md"], Expect::Absent);
         assert_eq!(state.seen["new.md"], Expect::Absent);
         assert_eq!(state.read_set.files, state.seen);
+    }
+
+    #[test]
+    fn delta_and_not_modified_reads_are_seen_at_the_returned_version() {
+        let mut state = state();
+        state.seen.insert("a.md".into(), Expect::Version(1));
+        state.seen.insert("b.md".into(), Expect::Version(4));
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
+            {"path": "a.md", "version": 3, "content_hash": "h", "base_version": 1, "diff": "@@"},
+            {"path": "b.md", "status": "not_modified", "version": 4, "content_hash": "h4"}
+        ]})));
+        assert_eq!(state.seen["a.md"], Expect::Version(3));
+        assert_eq!(state.seen["b.md"], Expect::Version(4));
+        assert_eq!(state.read_set.files, state.seen);
+    }
+
+    #[test]
+    fn conflict_clears_the_read_set_and_keeps_seen() {
+        let mut state = state();
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
+            {"path": "a.md", "version": 2, "content_hash": "h", "content": "x"}
+        ]})));
+        state.record_list(&list_result("talks/", 1, 1));
+        state.record_conflict();
+        assert_eq!(state.read_set, ReadSet::default());
+        assert_eq!(state.seen["a.md"], Expect::Version(2));
+    }
+
+    #[test]
+    fn first_epoch_is_adopted_and_a_new_one_is_detected() {
+        let mut state = state();
+        assert_eq!(state.epoch, None);
+        assert!(state.epoch_matches(1));
+        assert_eq!(state.epoch, Some(1));
+        assert!(state.epoch_matches(1));
+        assert!(!state.epoch_matches(2));
+        // Detecting is not resetting: the caller decides.
+        assert_eq!(state.epoch, Some(1));
+    }
+
+    #[test]
+    fn epoch_reset_forgets_versions_and_keeps_the_connection() {
+        let mut state = state();
+        state.epoch = Some(1);
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
+            {"path": "a.md", "version": 2, "content_hash": "h", "content": "x"}
+        ]})));
+        state.record_list(&list_result("talks/", 1, 1));
+        state.reset_for_epoch(Some(2));
+        assert_eq!(
+            state,
+            SessionState {
+                epoch: Some(2),
+                ..SessionState::new(URL, "demo")
+            }
+        );
     }
 
     #[test]
@@ -452,13 +554,15 @@ mod tests {
     #[test]
     fn successful_commit_updates_seen_and_clears_read_set() {
         let mut state = state();
-        state.record_read(&read_result(json!({"files": [
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
             {"path": "a.md", "version": 1, "content_hash": "h", "content": "x"}
         ]})));
         state.record_list(&list_result("talks/", 1, 1));
         let result = CommitResult {
             seq: 4,
+            epoch: 1,
             files: vec![committed("a.md", 2, false), committed("old.md", 6, true)],
+            replayed: false,
         };
         state.record_commit(&result, true);
         assert_eq!(state.seen["a.md"], Expect::Version(2));
@@ -473,7 +577,9 @@ mod tests {
         state.record_list(&list_result("talks/", 1, 1));
         let result = CommitResult {
             seq: 2,
+            epoch: 1,
             files: vec![committed("b.md", 1, false)],
+            replayed: false,
         };
         state.record_commit(&result, false);
         assert_eq!(state.seen["b.md"], Expect::Version(1));
@@ -556,7 +662,7 @@ mod tests {
     #[test]
     fn read_set_is_attached_without_written_paths() {
         let mut state = state();
-        state.record_read(&read_result(json!({"files": [
+        state.record_read(&read_result(json!({"epoch": 1, "files": [
             {"path": "data/pr\u{e9}ces.json", "version": 1, "content_hash": "h", "content": "{}"},
             {"path": "data/catalog.json", "version": 1, "content_hash": "h", "content": "{}"},
             {"path": "data/stated.json", "version": 1, "content_hash": "h", "content": "{}"}
@@ -646,6 +752,17 @@ mod tests {
     }
 
     #[test]
+    fn a_session_file_from_before_epochs_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let old = json!({"url": URL, "namespace": "demo", "seen": {"a.md": 1}, "read_set": {}});
+        fs::write(&path, old.to_string()).unwrap();
+        let session = Session::open(Some(&path), URL, "demo").unwrap();
+        assert_eq!(session.state.epoch, None);
+        assert_eq!(session.state.seen["a.md"], Expect::Version(1));
+    }
+
+    #[test]
     fn without_a_file_nothing_is_recorded() {
         let mut session = Session::open(None, URL, "demo").unwrap();
         session.state.seen.insert("a.md".into(), Expect::Version(1));
@@ -666,13 +783,14 @@ mod tests {
     #[test]
     fn state_json_shape() {
         let mut state = state();
+        state.epoch = Some(2);
         state.seen.insert("a.md".into(), Expect::Version(3));
         state.seen.insert("b.md".into(), Expect::Absent);
         state.record_list(&list_result("t/", 1, 2));
         assert_eq!(
             serde_json::to_value(&state).unwrap(),
             json!({
-                "url": URL, "namespace": "demo",
+                "url": URL, "namespace": "demo", "epoch": 2,
                 "seen": {"a.md": 3, "b.md": "absent"},
                 "read_set": {"files": {}, "folders": {"t/": {"membership_seq": 1, "content_seq": 2}}}
             })

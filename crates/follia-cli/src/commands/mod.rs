@@ -7,19 +7,34 @@ mod list;
 mod read;
 mod write;
 
-use follia_client::Client;
+use follia_client::{Client, ClientError, ServerError};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::cli::Command;
 use crate::config::Config;
 use crate::exit::CliError;
 use crate::session::Session;
 
+/// Runs one command. When the server reports a new epoch (the namespace was
+/// restored), the session's versions are reset before the error is reported.
 pub async fn run(command: Command, config: &Config) -> Result<(), CliError> {
     let mut session = Session::open(config.session.as_deref(), &config.url, &config.namespace)?;
+    let outcome = execute(command, config, &mut session).await;
+    if let Err(error) = &outcome {
+        if error.is_epoch_changed() {
+            let epoch = error.to_json().get("epoch").and_then(Value::as_u64);
+            session.state.reset_for_epoch(epoch);
+            session.save()?;
+        }
+    }
+    outcome
+}
+
+async fn execute(command: Command, config: &Config, session: &mut Session) -> Result<(), CliError> {
     let planned = match command {
-        Command::Read(args) => return read::run(config, &mut session, args).await,
-        Command::List(args) => return list::run(config, &mut session, args).await,
+        Command::Read(args) => return read::run(config, session, args).await,
+        Command::List(args) => return list::run(config, session, args).await,
         Command::Write(args) => write::write(args, &session.state)?,
         Command::Edit(args) => write::edit(args, &session.state)?,
         Command::Regex(args) => write::regex(args, &session.state)?,
@@ -29,11 +44,20 @@ pub async fn run(command: Command, config: &Config) -> Result<(), CliError> {
         Command::Rm(args) => write::rm(args, &session.state)?,
         Command::Commit(args) => commit::from_stdin(args, &session.state)?,
     };
-    commit::send(config, &mut session, planned).await
+    commit::send(config, session, planned).await
 }
 
-async fn connect(config: &Config) -> Result<Client, CliError> {
-    Ok(Client::connect(&config.url, &config.namespace, &config.token).await?)
+/// Connects, and checks the server's epoch against the session's: a
+/// different epoch means the namespace was restored since this session
+/// last talked to it, and fails with `epoch_changed`.
+async fn connect(config: &Config, session: &mut Session) -> Result<Client, CliError> {
+    let client = Client::connect(&config.url, &config.namespace, &config.token).await?;
+    let epoch = client.epoch();
+    if !session.state.epoch_matches(epoch) {
+        client.close().await;
+        return Err(ClientError::Server(ServerError::epoch_changed(epoch)).into());
+    }
+    Ok(client)
 }
 
 /// Prints one JSON document on stdout.

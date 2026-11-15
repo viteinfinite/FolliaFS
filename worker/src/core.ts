@@ -8,6 +8,7 @@
 import wasmModule from "./wasm/pkg/follia_wasm_bg.wasm";
 import {
   __wbg_reset_state,
+  commit_payload_hash,
   content_hash,
   core_version,
   decode_blob,
@@ -118,6 +119,15 @@ export function evaluateCommit(
     ),
   );
   return parseResult(resultJson);
+}
+
+/**
+ * The payload hash of a commit for idempotency: SHA-256 of its ops, reads,
+ * folders and message, independent of JSON key order. An `invalid` error
+ * when the input does not parse as a commit.
+ */
+export function commitPayloadHash(input: UncheckedCommitInput): CoreResult<string> {
+  return parseResult(callCore(() => commit_payload_hash(JSON.stringify(input))));
 }
 
 /** Unified diff from `oldText` to `newText` with three lines of context; empty when equal. */

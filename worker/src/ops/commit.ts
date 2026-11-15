@@ -1,12 +1,20 @@
-// `commit { ops, reads?, folders?, message?, idempotency_key? }`: the core
+// `commit { ops, reads?, folders?, message?, idempotency_key }`: the core
 // primitive (spec "Concurrency and correctness").
 //
-// Everything after the access check runs inside one `transactionSync`
-// callback, synchronously: load the StateView, evaluate it with follia-core,
-// then either enrich the error or write the plan. No `await` and no Promise
-// anywhere on this path, so no other request can interleave.
+// Everything after the access check and the payload hash runs inside one
+// `transactionSync` callback, synchronously: look up the idempotency key,
+// load the StateView, evaluate it with follia-core, then either enrich the
+// error or write the plan and store the result under the key. No `await`
+// and no Promise anywhere on this path, so no other request can interleave.
 
-import { evaluateCommit } from "../core";
+import { commitPayloadHash, evaluateCommit } from "../core";
+import {
+  findStoredCommit,
+  type IdempotencyScope,
+  keyReused,
+  parseIdempotencyKey,
+  storeCommit,
+} from "../idempotency";
 import { type AuthenticatedCaller, forbidden, invalid, isObject, OpError, tooLarge } from "../protocol";
 import { loadCommitState } from "../state-loader";
 import type { NamespaceStore } from "../storage";
@@ -26,7 +34,10 @@ export interface CommittedFile {
 
 export interface CommitResult {
   seq: number;
+  epoch: number;
   files: CommittedFile[];
+  /** Present on a retry: this is the stored result of the original commit. */
+  replayed?: true;
 }
 
 export function commit(
@@ -39,23 +50,43 @@ export function commit(
     throw forbidden(`${caller.identity} has read-only access to this namespace`);
   }
   const input = parseCommitArgs(args);
+  const key = parseIdempotencyKey(args.idempotency_key);
+  const payloadHash = commitPayloadHash(input);
+  if ("err" in payloadHash) {
+    throw new OpError(payloadHash.err);
+  }
   const coreCaller: Caller = { identity: caller.identity, kind: caller.kind, admin: caller.admin };
 
   return storage.transactionSync((): CommitResult => {
+    const now = Date.now();
+    const scope: IdempotencyScope = { epoch: store.epoch(), identity: caller.identity, key };
+
+    // A retry: replay the stored result, or refuse a different payload.
+    const stored = findStoredCommit(storage.sql, scope, now);
+    if (stored !== undefined) {
+      if (stored.payload_hash !== payloadHash.ok) {
+        throw keyReused();
+      }
+      const original: CommitResult = JSON.parse(stored.result);
+      return { ...original, replayed: true };
+    }
+
     const state = loadCommitState(store, input);
     const evaluated = evaluateCommit(input, state, coreCaller);
     if ("err" in evaluated) {
       // Throwing also rolls the transaction back, though nothing was written.
+      // Failed commits are not stored: a retry is evaluated again.
       throw new OpError(enrichError(store, evaluated.err));
     }
-    return applyPlan(store, caller, input.message, state, evaluated.ok);
+    const result = applyPlan(store, caller, input.message, state, evaluated.ok);
+    storeCommit(storage.sql, scope, payloadHash.ok, result, now);
+    return result;
   });
 }
 
 /**
  * Checks the outer shape of a commit. The ops and preconditions themselves
- * are validated by the core. `idempotency_key` is accepted and ignored until
- * idempotency lands (PLAN CP5).
+ * are validated by the core; `idempotency_key` is checked by the caller.
  */
 function parseCommitArgs(args: Record<string, unknown>): UncheckedCommitInput {
   const { ops, reads = [], folders = [], message = "" } = args;
@@ -90,16 +121,17 @@ function applyPlan(
   plan: CommitPlan,
 ): CommitResult {
   const seq = store.headSeq() + 1;
+  const epoch = store.epoch();
   store.insertCommit({
     seq,
-    epoch: store.epoch(),
+    epoch,
     author: caller.identity,
     kind: caller.kind,
     message,
     created_at: Date.now(),
   });
   const files = plan.changes.map((change) => applyChange(store, state, seq, change));
-  return { seq, files };
+  return { seq, epoch, files };
 }
 
 function applyChange(store: NamespaceStore, state: StateView, seq: number, change: FileChange): CommittedFile {

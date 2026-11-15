@@ -288,10 +288,12 @@ dependencies = [
  "follia-client",
  "follia-core",
  "fs4",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

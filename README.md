@@ -24,7 +24,7 @@ curl -s localhost:8787/v1/ns/demo/_info
 
 ### Dev tokens
 
-Clients authenticate with Phase 0 dev tokens from the `FOLLIA_DEV_TOKENS` secret. For `pnpm dev`, create `worker/.dev.vars` (gitignored) from the example, which defines three tokens for the `demo` namespace: an agent writer (`dev-agent-token`), a human writer (`dev-human-token`) and a read-only reader (`dev-reader-token`):
+Clients authenticate with Phase 0 dev tokens from the `FOLLIA_DEV_TOKENS` secret. For `pnpm dev`, create `worker/.dev.vars` (gitignored) from the example, which defines four tokens for the `demo` namespace: an agent writer (`dev-agent-token`), a human writer (`dev-human-token`), a read-only reader (`dev-reader-token`) and an admin (`dev-admin-token`):
 
 ```sh
 cp worker/.dev.vars.example worker/.dev.vars
@@ -35,6 +35,17 @@ The tests use their own tokens, set in `worker/vitest.config.ts`.
 ### WebSocket protocol
 
 `GET /v1/ns/:ns/ws` upgrades to a WebSocket. Send the token as `Authorization: Bearer <token>`, or, from browsers and Node's built-in `WebSocket`, as the subprotocol list `follia.v1, follia.token.<token>`. Requests are JSON text frames `{"id": 1, "op": "read" | "list" | "batch" | "commit", ...}`; replies are `{"id": 1, "result": ...}` or `{"id": 1, "error": {"status": "conflict", ...}}`. `{"op":"ping"}` is answered with `{"op":"pong"}`.
+
+- The first frame on a socket is `{"op": "hello", "epoch": N, "head_seq": M}`. Results of `read`, `list` and `commit` carry the `epoch`.
+- `commit` needs an `idempotency_key` (1 to 128 printable ASCII characters). Resending the same commit with the same key within 24 hours returns the first result with `"replayed": true`; the same key with a different payload is `invalid` (`details: ["idempotency_key_reused"]`). Failed commits are not remembered.
+- `read` takes `paths` as strings or `{"path", "if_hash"?, "since_version"?}`, and an optional `at_seq`. `if_hash` answers `{"status": "not_modified", "version", "content_hash"}` when the content is unchanged; `since_version` answers `{"version", "content_hash", "base_version", "diff"}` when the diff is under 40% of the file (and `not_modified` at the same version); `at_seq` reads every file as of that commit, or fails with `snapshot_expired` below the history floor or from another epoch.
+- Any request may carry the `epoch` it was made in; from an old epoch it fails with `{"status": "epoch_changed", "epoch": <current>}`.
+
+**Epochs.** A control-plane Durable Object (`ControlDO`) holds each namespace's authoritative epoch. When it changes (a point-in-time restore), the namespace adopts it, forgets its idempotency keys, sends `{"op": "epoch_changed", "epoch": N}` to every socket and closes it with code 4001. To simulate a restore locally:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer dev-admin-token" localhost:8787/v1/ns/demo/_admin/bump-epoch
+```
 
 ### Demo
 
@@ -63,11 +74,11 @@ cargo install --path crates/follia-cli   # installs `follia`
 | `FOLLIA_NS` | `--ns` | Namespace, required |
 | `FOLLIA_SESSION` | `--session` | Session state file; give each agent session its own |
 
-Commands: `read <path>...` (`--raw` for one file: content on stdout, `{path, version, content_hash}` on stderr), `list [prefix]`, `write <path>` (content on stdin, byte for byte; `--create` to create), `edit <path>` (`--old`/`--new`, or `{"old", "new"}` on stdin), `regex <path>` (`--pattern`/`--replacement`/`--expect-matches`, or the same as JSON on stdin), `patch <path>` (JSON Patch on stdin), `mv <from> <to>` (`--overwrite`), `mv-dir <from> <to>`, `rm <path>`, and `commit` (`{"ops", "reads"?, "folders"?, "message"?}` on stdin). Write commands take `-m` for the message, `--expect <N|absent>` to override the base version, and `--no-read-set`.
+Commands: `read <path>...` (`--raw` for one file: content on stdout, `{path, version, content_hash, kind}` on stderr; `--at-seq N` for a snapshot; for one path, `--if-hash H` for `not_modified` when unchanged and `--since V` for a diff from version V), `list [prefix]`, `write <path>` (content on stdin, byte for byte; `--create` to create), `edit <path>` (`--old`/`--new`, or `{"old", "new"}` on stdin), `regex <path>` (`--pattern`/`--replacement`/`--expect-matches`, or the same as JSON on stdin), `patch <path>` (JSON Patch on stdin), `mv <from> <to>` (`--overwrite`), `mv-dir <from> <to>`, `rm <path>`, and `commit` (`{"ops", "reads"?, "folders"?, "message"?}` on stdin; `--idempotency-key K` to make a scripted commit safe to rerun). Write commands take `-m` for the message, `--expect <N|absent>` to override the base version, and `--no-read-set`.
 
-**Session file.** With `FOLLIA_SESSION` set, the CLI records the version of every file you `read` (`seen`) and every folder you `list`, and keeps them as the read set of your next commit. A write is based on the version you last saw: `--expect`, else `--create` (absent), else `seen`. The CLI never fetches a version on your behalf, so a write to a file you have not read exits 4. Each commit attaches the read set (`reads` for files, `folders` with `membership_seq`), so it fails if anything you relied on changed. A successful commit records the new versions and clears the read set; a failed one changes nothing, so you read again before retrying. Without `FOLLIA_SESSION`, writes need `--expect` or `--create`.
+**Session file.** With `FOLLIA_SESSION` set, the CLI records the version of every file you `read` (`seen`) and every folder you `list`, and keeps them as the read set of your next commit. A write is based on the version you last saw: `--expect`, else `--create` (absent), else `seen`. The CLI never fetches a version on your behalf, so a write to a file you have not read exits 4. Each commit attaches the read set (`reads` for files, `folders` with `membership_seq`), so it fails if anything you relied on changed. A successful commit records the new versions and clears the read set; a conflict clears the read set and keeps `seen`; any other failure changes nothing. A diff (`--since`) or `not_modified` answer counts as seen at the returned version; a snapshot read (`--at-seq`) records nothing. The session also records the namespace's epoch: when the namespace was restored, the next command exits 3 with `{"status": "epoch_changed", "epoch": N}` and the session's versions are reset, so read again. If the connection drops during a commit, the CLI reconnects once and resends it with the same idempotency key. Without `FOLLIA_SESSION`, writes need `--expect` or `--create`.
 
-**Exit codes.** 0 ok; 1 transport, protocol, internal or session-file error; 2 usage; 3 conflict; 4 rejected as written (`invalid`, `match_count`, `too_large`, `not_found`, or no known base version); 5 forbidden.
+**Exit codes.** 0 ok; 1 transport, protocol, internal or session-file error; 2 usage; 3 conflict or `epoch_changed`; 4 rejected as written (`invalid`, `match_count`, `too_large`, `not_found`, `snapshot_expired`, or no known base version); 5 forbidden.
 
 An agent's session, with `pnpm dev` running:
 
@@ -82,4 +93,4 @@ EOF
 echo $?                               # 0, or 3 with a diff if someone changed the file since v1
 ```
 
-On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder) against `pnpm dev`.
+On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder, idempotent retries, snapshot, conditional and delta reads, and an epoch bump) against `pnpm dev`.

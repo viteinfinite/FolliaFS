@@ -15,6 +15,7 @@ export const AGENT_TOKEN = "test-agent-token";
 export const HUMAN_TOKEN = "test-human-token";
 export const READER_TOKEN = "test-reader-token";
 export const OTHER_TOKEN = "test-other-token";
+export const ADMIN_TOKEN = "test-admin-token";
 
 export const BASE_URL = "https://follia.test";
 
@@ -23,6 +24,13 @@ export interface Reply {
   id: string | number | null;
   result?: unknown;
   error?: ErrorBody;
+}
+
+/** A frame the server sends on its own: `hello` on open, `epoch_changed` before closing. */
+export interface ServerEvent {
+  op: string;
+  epoch: number;
+  head_seq?: number;
 }
 
 export function stubFor(namespace: string) {
@@ -40,24 +48,48 @@ export class Client {
   private readonly waiting = new Map<string | number | null, (reply: Reply) => void>();
   /** Every reply, in arrival order. */
   readonly received: Reply[] = [];
+  /** Every server event (frames with an `op` and no `id`), in arrival order. */
+  readonly events: ServerEvent[] = [];
+  /** The `hello` frame, the first frame the server sends. */
+  readonly hello: Promise<ServerEvent>;
+  /** The close code and reason, once the server closes the socket. */
+  readonly closed: Promise<{ code: number; reason: string }>;
 
   constructor(readonly socket: WebSocket) {
+    let resolveHello: (hello: ServerEvent) => void = () => {};
+    this.hello = new Promise((resolve) => {
+      resolveHello = resolve;
+    });
+    this.closed = new Promise((resolve) => {
+      socket.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason }));
+    });
     socket.addEventListener("message", (event) => {
-      const reply: Reply = JSON.parse(String(event.data));
-      this.received.push(reply);
-      const resolve = this.waiting.get(reply.id);
+      const frame: Reply | ServerEvent = JSON.parse(String(event.data));
+      if (isEvent(frame)) {
+        this.events.push(frame);
+        if (frame.op === "hello") {
+          resolveHello(frame);
+        }
+        return;
+      }
+      this.received.push(frame);
+      const resolve = this.waiting.get(frame.id);
       if (resolve !== undefined) {
-        this.waiting.delete(reply.id);
-        resolve(reply);
+        this.waiting.delete(frame.id);
+        resolve(frame);
       }
     });
   }
 
-  /** Sends a request and waits for the reply with the same id. */
+  /**
+   * Sends a request and waits for the reply with the same id. A commit
+   * without an `idempotency_key` gets a fresh one.
+   */
   send(op: string, args: Record<string, unknown> = {}): Promise<Reply> {
     const id = this.nextId++;
     const reply = this.waitFor(id);
-    this.socket.send(JSON.stringify({ id, op, ...args }));
+    const request = op === "commit" && !("idempotency_key" in args) ? { idempotency_key: newKey(), ...args } : args;
+    this.socket.send(JSON.stringify({ id, op, ...request }));
     return reply;
   }
 
@@ -118,7 +150,7 @@ export class Client {
   }
 }
 
-/** Connects with a bearer token and returns a client. */
+/** Connects with a bearer token and returns a client, once its `hello` frame arrived. */
 export async function connect(namespace = "test", token = AGENT_TOKEN): Promise<Client> {
   const response = await upgrade(namespace, { Authorization: `Bearer ${token}` });
   expect(response.status).toBe(101);
@@ -126,8 +158,19 @@ export async function connect(namespace = "test", token = AGENT_TOKEN): Promise<
   if (socket === null) {
     throw new Error("no WebSocket in the 101 response");
   }
+  const client = new Client(socket);
   socket.accept();
-  return new Client(socket);
+  await client.hello;
+  return client;
+}
+
+/** A fresh idempotency key. */
+export function newKey(): string {
+  return crypto.randomUUID();
+}
+
+function isEvent(frame: Reply | ServerEvent): frame is ServerEvent {
+  return "op" in frame && !("id" in frame);
 }
 
 let counter = 0;

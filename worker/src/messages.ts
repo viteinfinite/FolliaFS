@@ -2,7 +2,11 @@
 // frames `{ "id", "op", ...args }`, answered with `{ "id", "result" }` or
 // `{ "id", "error" }`. Handling is synchronous, so frames are answered in
 // arrival order and clients may pipeline.
+//
+// A request may carry the `epoch` it was made in; it is checked before the
+// operation runs (and before a commit's transaction starts), see src/epoch.ts.
 
+import { checkRequestEpoch } from "./epoch";
 import { batch } from "./ops/batch";
 import { commit } from "./ops/commit";
 import { list } from "./ops/list";
@@ -33,6 +37,7 @@ export function handleFrame(frame: string | ArrayBuffer, context: MessageContext
     if (typeof op !== "string") {
       throw invalid("request has no `op`");
     }
+    checkRequestEpoch(request.body, context.store);
     return { id, result: runOp(op, args, context) };
   } catch (error) {
     if (error instanceof OpError) {

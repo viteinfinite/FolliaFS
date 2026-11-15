@@ -141,6 +141,7 @@ pub fn mv_dir(args: MvDirArgs, state: &SessionState) -> Result<PlannedCommit, Cl
             .message
             .unwrap_or_else(|| format!("follia mv-dir {} {}", args.from_prefix, args.to_prefix)),
         attach_read_set: !args.flags.no_read_set,
+        idempotency_key: None,
     })
 }
 
@@ -161,5 +162,6 @@ fn single(op: Op, flags: WriteFlags, default_message: String) -> PlannedCommit {
         folders: Vec::new(),
         message: flags.message.unwrap_or(default_message),
         attach_read_set: !flags.no_read_set,
+        idempotency_key: None,
     }
 }

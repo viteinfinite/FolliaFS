@@ -20,6 +20,9 @@ const TOKEN_PROTOCOL_PREFIX = "follia.token.";
 /** Internal header carrying the caller from the Worker to the Durable Object. */
 export const CALLER_HEADER = "X-Follia-Caller";
 
+/** Internal header carrying the namespace name from the Worker to the Durable Object. */
+export const NAMESPACE_HEADER = "X-Follia-Namespace";
+
 interface TokenGrant {
   caller: AuthenticatedCaller;
   namespaces: string[];

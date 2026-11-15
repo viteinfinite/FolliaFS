@@ -9,11 +9,11 @@ describe("message protocol", () => {
     const ids = ["a", 2, "c", 4];
     const replies = Promise.all(ids.map((id) => client.waitFor(id)));
     client.socket.send(
-      JSON.stringify({ id: "a", op: "commit", ops: [{ op: "write", path: `${folder}/x`, content: "1", expect: "absent" }] }),
+      JSON.stringify({ id: "a", op: "commit", idempotency_key: crypto.randomUUID(), ops: [{ op: "write", path: `${folder}/x`, content: "1", expect: "absent" }] }),
     );
     client.socket.send(JSON.stringify({ id: 2, op: "read", paths: [`${folder}/x`] }));
     client.socket.send(
-      JSON.stringify({ id: "c", op: "commit", ops: [{ op: "edit", path: `${folder}/x`, old: "1", new: "2", expect: 1 }] }),
+      JSON.stringify({ id: "c", op: "commit", idempotency_key: crypto.randomUUID(), ops: [{ op: "edit", path: `${folder}/x`, old: "1", new: "2", expect: 1 }] }),
     );
     client.socket.send(JSON.stringify({ id: 4, op: "read", paths: [`${folder}/x`] }));
     const [first, second, third, fourth] = await replies;

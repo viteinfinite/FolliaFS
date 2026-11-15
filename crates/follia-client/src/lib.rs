@@ -4,7 +4,7 @@
 //! ```no_run
 //! # async fn demo() -> Result<(), follia_client::ClientError> {
 //! let client = follia_client::Client::connect("ws://localhost:8787", "demo", "token").await?;
-//! let read = client.read(&["talks/a.md".to_string()]).await?;
+//! let read = client.read(&follia_client::ReadRequest::paths(["talks/a.md"])).await?;
 //! # Ok(()) }
 //! ```
 
@@ -12,9 +12,9 @@ mod client;
 mod error;
 mod types;
 
-pub use client::Client;
+pub use client::{Client, Hello};
 pub use error::{ClientError, ErrorStatus, ServerError};
 pub use types::{
     BatchItem, BatchOutput, BatchRequest, BatchResult, CommitRequest, CommitResult, CommittedFile,
-    ListEntry, ListResult, NotFound, ReadFile, ReadResult,
+    ListEntry, ListResult, NotFound, NotModified, ReadFile, ReadPath, ReadRequest, ReadResult,
 };

@@ -241,6 +241,25 @@ export class NamespaceStore {
     return rows.length === 0 ? undefined : rows[0].content_hash;
   }
 
+  /**
+   * The newest version of a path committed at or before `atSeq`: its
+   * content hash is null for a tombstone. Undefined when the path did not
+   * exist yet. Versions grow with commit seqs, so the newest version is the
+   * one with the highest seq.
+   */
+  versionAtSeq(path: string, atSeq: number): { version: number; content_hash: string | null } | undefined {
+    const rows = this.sql
+      .exec<{ version: number; content_hash: string | null }>(
+        `SELECT version, content_hash FROM file_versions
+          WHERE path = ? AND commit_seq <= ?
+          ORDER BY version DESC LIMIT 1`,
+        path,
+        atSeq,
+      )
+      .toArray();
+    return rows.length === 0 ? undefined : rows[0];
+  }
+
   /** The latest tombstone version of a path, or 0 if it was never deleted. */
   lastTombstoneVersion(path: string): number {
     return this.sql
@@ -274,7 +293,16 @@ export class NamespaceStore {
   }
 
   epoch(): number {
-    return Number(this.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'epoch'").one().value);
+    return Number(this.meta("epoch"));
+  }
+
+  /** Commits below this seq may have been pruned from history (spec "Limits"). */
+  historyFloorSeq(): number {
+    return Number(this.meta("history_floor_seq"));
+  }
+
+  private meta(key: string): string {
+    return this.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).one().value;
   }
 
   insertCommit(commit: CommitRow): void {

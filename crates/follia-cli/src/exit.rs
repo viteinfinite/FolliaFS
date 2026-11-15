@@ -19,8 +19,10 @@ Exit codes:
   0  ok
   1  transport, protocol, internal or session-file error
   2  usage error (bad flags, missing FOLLIA_TOKEN or FOLLIA_NS)
-  3  conflict: something changed since this session read it; read again and retry
+  3  conflict: something changed since this session read it; read again and retry.
+     Also epoch_changed: the namespace was restored; the session was reset, read again
   4  rejected as written: invalid, match_count, too_large, not_found,
+     snapshot_expired (--at-seq below the history kept),
      or no known version to base a write on (read the file first)
   5  forbidden: the token cannot do this
 
@@ -103,21 +105,37 @@ impl CliError {
     }
 }
 
+impl CliError {
+    /// The server's status, for errors that come from the server.
+    pub fn server_status(&self) -> Option<&ErrorStatus> {
+        match self {
+            CliError::Client(ClientError::Server(error)) => Some(&error.status),
+            _ => None,
+        }
+    }
+
+    /// True for `epoch_changed`: the namespace was restored.
+    pub fn is_epoch_changed(&self) -> bool {
+        self.server_status() == Some(&ErrorStatus::EpochChanged)
+    }
+}
+
 impl From<ClientError> for CliError {
     fn from(error: ClientError) -> CliError {
         CliError::Client(error)
     }
 }
 
-/// The spec's exit codes: 3 conflict, 4 for any request rejected as
-/// written, 5 forbidden, 1 for everything else.
+/// The spec's exit codes: 3 conflict (and epoch_changed: read again), 4 for
+/// any request rejected as written, 5 forbidden, 1 for everything else.
 pub fn exit_code_for_status(status: &ErrorStatus) -> u8 {
     match status {
-        ErrorStatus::Conflict => EXIT_CONFLICT,
+        ErrorStatus::Conflict | ErrorStatus::EpochChanged => EXIT_CONFLICT,
         ErrorStatus::Invalid
         | ErrorStatus::MatchCount
         | ErrorStatus::TooLarge
-        | ErrorStatus::NotFound => EXIT_INVALID,
+        | ErrorStatus::NotFound
+        | ErrorStatus::SnapshotExpired => EXIT_INVALID,
         ErrorStatus::Forbidden => EXIT_FORBIDDEN,
         ErrorStatus::Internal | ErrorStatus::Other(_) => EXIT_OTHER,
     }
@@ -140,6 +158,12 @@ fn server_hint(status: &ErrorStatus, body: &Value) -> String {
         }
         ErrorStatus::MatchCount => {
             "follia: the pattern matched a different number of times than expected; nothing was written".to_string()
+        }
+        ErrorStatus::EpochChanged => {
+            "follia: epoch_changed: namespace was restored; read again (this session's versions were reset)".to_string()
+        }
+        ErrorStatus::SnapshotExpired => {
+            "follia: snapshot_expired: that commit is no longer in history; read without --at-seq".to_string()
         }
         _ => {
             let message = body.get("message").and_then(Value::as_str).unwrap_or("");
@@ -170,6 +194,8 @@ mod tests {
         assert_eq!(server("too_large").exit_code(), 4);
         assert_eq!(server("not_found").exit_code(), 4);
         assert_eq!(server("forbidden").exit_code(), 5);
+        assert_eq!(server("epoch_changed").exit_code(), 3);
+        assert_eq!(server("snapshot_expired").exit_code(), 4);
         assert_eq!(server("internal").exit_code(), 1);
         assert_eq!(server("something_new").exit_code(), 1);
     }
@@ -201,6 +227,18 @@ mod tests {
         let error = CliError::Client(ClientError::Server(ServerError::from_body(body.clone())));
         assert_eq!(error.to_json(), body);
         assert!(error.hint().contains("follia read a"));
+    }
+
+    #[test]
+    fn epoch_changed_is_reported_with_its_epoch() {
+        let error = CliError::Client(ClientError::Server(ServerError::epoch_changed(4)));
+        assert_eq!(
+            error.to_json(),
+            json!({ "status": "epoch_changed", "epoch": 4 })
+        );
+        assert!(error.is_epoch_changed());
+        assert!(error.hint().contains("namespace was restored; read again"));
+        assert!(!server("conflict").is_epoch_changed());
     }
 
     #[test]
