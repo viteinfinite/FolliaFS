@@ -95,6 +95,11 @@ Save-before-outside-write; agent `edit` as Yjs update when anchor matches once; 
 · **Check:** with two windows open, `follia edit` lands in both without conflict; `follia write` conflicts with a diff; site page reloads on commit.
 
 ## Phase 3 — Scale-out (not planned in detail)
+
+### CP16 — MCP wrapper (local stdio)
+`follia mcp`: a stdio MCP server in the CLI over the client crate, for hosts without a shell. Tools mirror the CLI (`read`, `list`, `write`, `edit`, `regex_replace`, `patch`, `commit`, `log`, `revert`, `lease`) with the same strict versions and read set; conflicts come back as tool results with the diff. A remote MCP endpoint in the Worker is left for later (decided after CP15).
+· **Check:** `claude mcp add follia -- follia mcp`; UC1.1 and UC1.3 through the tools.
+
 R2 snapshots by content hash, MCP wrapper, git export, nightly backups to non-Cloudflare storage, staging tests for PITR / tiered cache / purges, placement hint + jurisdiction at creation (could move earlier if needed).
 
 ## Decisions
