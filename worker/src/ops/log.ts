@@ -38,6 +38,10 @@ export interface LogCommit {
   created_at: number;
   /** The seq this commit reverted; null unless it was made by `revert`. */
   reverts_seq: number | null;
+  /** Present on the save of a live co-editing session (always kind `human`). */
+  live_session?: true;
+  /** Present on a session save several tokens contributed to: the identities after `author`. */
+  co_authors?: string[];
   /** The files this commit changed (matching the filter), in path order. */
   files: CommitFile[];
   /** Present when the commit changed more than MAX_LOG_FILES_PER_COMMIT matching files. */

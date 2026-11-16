@@ -1,0 +1,14 @@
+[package]
+name = "follia-ydoc"
+version = "0.1.0"
+edition = "2021"
+description = "Live co-editing (Yjs) for Follia: pure functions over yrs documents, compiled into the writer's WASM only (the CLI does not depend on it)."
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+thiserror = "2"
+# Wire-compatible with the `yjs` npm package (update format v1). Pinned: a
+# newer yrs must be checked against the editor's yjs version first. 0.27+
+# needs a newer rustc than the workspace's (if-let guards).
+yrs = "=0.26.0"

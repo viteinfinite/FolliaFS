@@ -93,6 +93,16 @@ pub fn parse_rules(content: &str) -> Result<Vec<Rule>, FolliaError> {
         .collect()
 }
 
+/// True when `path` has a schema: a rule of `rules_content` (the rules
+/// file's content) covers it. Rules that do not parse count as covering
+/// every path, so a broken rules file never lets a file skip validation.
+pub fn rules_cover_path(rules_content: &str, path: &str) -> bool {
+    match parse_rules(rules_content) {
+        Ok(rules) => rules.iter().any(|rule| any_glob_matches(&rule.paths, path)),
+        Err(_) => true,
+    }
+}
+
 fn check_rule(index: usize, raw: RawRule) -> Result<Rule, FolliaError> {
     if raw.paths.is_empty() {
         return Err(rules_invalid(format!("rule {index} has no `paths`")));
@@ -374,6 +384,15 @@ mod tests {
             Err(FolliaError::Invalid { message, .. }) => message,
             other => panic!("expected an invalid rules error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rules_cover_matching_paths_only() {
+        assert!(rules_cover_path(RULES, "data/prices.json"));
+        assert!(!rules_cover_path(RULES, "talks/a.md"));
+        assert!(!rules_cover_path(RULES, "data/sub/prices.json"));
+        // A rules file that does not parse covers everything.
+        assert!(rules_cover_path("{", "talks/a.md"));
     }
 
     #[test]

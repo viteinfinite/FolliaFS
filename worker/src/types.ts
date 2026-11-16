@@ -88,7 +88,7 @@ export interface InterveningCommit {
   author: string | null;
   kind: Kind | null;
   deleted: boolean;
-  /** The save of a live co-editing session (CP14); always false for now. */
+  /** The save of a live co-editing session (src/live/). */
   live_session: boolean;
 }
 

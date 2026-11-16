@@ -83,7 +83,7 @@ export function writeBudgetFull(sql: SqlStorage, full: boolean): void {
 }
 
 /** A numeric `meta` value; `fallback` when the key is missing or not a number. */
-function metaNumber(sql: SqlStorage, key: string, fallback: number): number {
+export function metaNumber(sql: SqlStorage, key: string, fallback: number): number {
   const rows = sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray();
   if (rows.length === 0) {
     return fallback;

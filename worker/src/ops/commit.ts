@@ -87,13 +87,27 @@ export function requireWriteAccess(caller: AuthenticatedCaller): void {
  * moved on.
  */
 export interface CommitJob {
-  key: string;
+  /**
+   * The idempotency key; null for a live session save, which no client
+   * retries (the alarm retries a failed save, evaluated afresh), so nothing
+   * is looked up or stored for it.
+   */
+  key: string | null;
   /** Hash of the request, compared with the stored one on a retry. */
   payloadHash: string;
   /** Recorded in `commits.reverts_seq`: the seq a revert undoes, null for a plain commit. */
   revertsSeq: number | null;
   /** Builds the commit; may throw an OpError, which aborts the transaction. */
   build: () => UncheckedCommitInput;
+  /** Set for the save of a live co-editing session (src/live/sessions.ts). */
+  liveSave?: LiveSave;
+}
+
+/** What a session save records on its commit row. */
+export interface LiveSave {
+  sessionId: string;
+  /** The contributors after the author; null when the author was alone. */
+  coAuthors: string[] | null;
 }
 
 /**
@@ -114,10 +128,11 @@ export function runCommit(
 
   return storage.transactionSync((): CommitResult => {
     const now = Date.now();
-    const scope: IdempotencyScope = { epoch: store.epoch(), identity: caller.identity, key: job.key };
+    const scope: IdempotencyScope | null =
+      job.key === null ? null : { epoch: store.epoch(), identity: caller.identity, key: job.key };
 
     // A retry: replay the stored result, or refuse a different payload.
-    const stored = findStoredCommit(storage.sql, scope, now);
+    const stored = scope === null ? undefined : findStoredCommit(storage.sql, scope, now);
     if (stored !== undefined) {
       if (stored.payload_hash !== job.payloadHash) {
         throw keyReused();
@@ -135,8 +150,10 @@ export function runCommit(
       throw new OpError(enrichError(store, pathScope, evaluated.err));
     }
     checkHistoryBudget(storage.sql, evaluated.ok);
-    const result = applyPlan(store, caller, job.revertsSeq, input.message, state, evaluated.ok);
-    storeCommit(storage.sql, scope, job.payloadHash, result, now);
+    const result = applyPlan(store, caller, job, input.message, state, evaluated.ok);
+    if (scope !== null) {
+      storeCommit(storage.sql, scope, job.payloadHash, result, now);
+    }
     return result;
   });
 }
@@ -173,13 +190,14 @@ function parseCommitArgs(args: Record<string, unknown>): UncheckedCommitInput {
 function applyPlan(
   store: NamespaceStore,
   caller: AuthenticatedCaller,
-  revertsSeq: number | null,
+  job: CommitJob,
   message: string,
   state: StateView,
   plan: CommitPlan,
 ): CommitResult {
   const seq = store.headSeq() + 1;
   const epoch = store.epoch();
+  const revertsSeq = job.revertsSeq;
   store.insertCommit({
     seq,
     epoch,
@@ -190,6 +208,8 @@ function applyPlan(
     // back: history pruning finds "older than" by seq (src/history/floor.ts).
     created_at: Math.max(Date.now(), store.headCreatedAt()),
     reverts_seq: revertsSeq,
+    session_id: job.liveSave?.sessionId ?? null,
+    co_authors: job.liveSave?.coAuthors ?? null,
   });
   const files = plan.changes.map((change) => applyChange(store, state, seq, change));
   const result: CommitResult = { seq, epoch, files };

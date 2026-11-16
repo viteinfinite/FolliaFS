@@ -5,6 +5,7 @@
 
 import { clearIdempotency } from "./idempotency";
 import { clearLeases } from "./leases/store";
+import { clearLive } from "./live/store";
 import { invalid, OpError } from "./protocol";
 import type { NamespaceStore } from "./storage";
 import { clearSubscriptions } from "./subscriptions/registry";
@@ -12,14 +13,17 @@ import { clearSubscriptions } from "./subscriptions/registry";
 /**
  * Clears the state that belonged to the previous epoch. Runs inside the
  * transaction that sets the new `meta.epoch`, which also closes every
- * socket. Idempotency keys, subscriptions and leases go now; live sessions
- * (CP14) will be cleared here too. No lease frames are sent: every socket
- * is closed with `epoch_changed` anyway.
+ * socket. Idempotency keys, subscriptions, leases and live sessions (with
+ * their editors and unsaved updates: the restore rewound the files they
+ * were based on) go. No lease or live frames are sent: every socket is
+ * closed with `epoch_changed` anyway, and a client presenting an old
+ * session id gets `stale_session`.
  */
 export function onEpochChanged(sql: SqlStorage): void {
   clearIdempotency(sql);
   clearSubscriptions(sql);
   clearLeases(sql);
+  clearLive(sql);
 }
 
 /**

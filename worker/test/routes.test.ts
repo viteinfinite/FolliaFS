@@ -42,7 +42,7 @@ describe("GET /v1/ns/:ns/_info", () => {
     expect(response.contentType).toBe(JSON_CONTENT_TYPE);
     expect(response.body).toEqual({
       namespace: "info-new",
-      schema_version: 6,
+      schema_version: 7,
       epoch: 1,
       head_seq: 0,
       core_version: CORE_CRATE_VERSION,

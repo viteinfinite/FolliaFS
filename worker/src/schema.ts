@@ -219,6 +219,63 @@ function addLeasesAndPruning(sql: SqlStorage): void {
   `);
 }
 
+/**
+ * Version 7: live co-editing sessions (CP14, src/live/).
+ *
+ * `ydoc_sessions`: one live session per file, while two or more editors
+ * have it open. `state` is the session's Yjs document as last compacted
+ * (seeded by the server from `base_version`, then replaced at each save);
+ * `base_version` is the file version its last save produced (or the seed).
+ * `dirty_since` is when the first update since the last save arrived (NULL
+ * when everything is saved), `contributors` the identities that sent those
+ * updates, in order (a JSON array).
+ *
+ * `ydoc_updates`: the updates received since the last compaction, written
+ * on receipt so every acknowledged update is durable. Applied on top of
+ * `state` in `seq` order. (`bytes` is the spec's `update` column; UPDATE
+ * is an SQL keyword.)
+ *
+ * `live_editors`: which sockets have which file open for editing. Rows go
+ * with their connection, like subscriptions.
+ *
+ * `commits.session_id` and `commits.co_authors`: a session save records
+ * its session and, when several tokens contributed, the identities after
+ * the first one (the author) as a JSON array. NULL for any other commit.
+ */
+function addLiveSessions(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE ydoc_sessions (
+      path TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL UNIQUE,
+      base_version INTEGER NOT NULL,
+      state BLOB NOT NULL,
+      dirty_since INTEGER,
+      contributors TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec(`
+    CREATE TABLE ydoc_updates (
+      session_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      bytes BLOB NOT NULL,
+      PRIMARY KEY (session_id, seq)
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec(`
+    CREATE TABLE live_editors (
+      path TEXT NOT NULL,
+      conn_id TEXT NOT NULL,
+      identity TEXT NOT NULL,
+      opened_at INTEGER NOT NULL,
+      PRIMARY KEY (path, conn_id)
+    ) STRICT, WITHOUT ROWID
+  `);
+  sql.exec("CREATE INDEX live_editors_by_conn ON live_editors (conn_id)");
+  sql.exec("ALTER TABLE commits ADD COLUMN session_id TEXT");
+  sql.exec("ALTER TABLE commits ADD COLUMN co_authors TEXT");
+}
+
 /** `MIGRATIONS[i]` upgrades a namespace from schema version `i` to `i + 1`. */
 const MIGRATIONS: Migration[] = [
   createCoreTables,
@@ -227,6 +284,7 @@ const MIGRATIONS: Migration[] = [
   addTokens,
   addSubscriptions,
   addLeasesAndPruning,
+  addLiveSessions,
 ];
 
 /** The schema version a fully migrated namespace is at. */

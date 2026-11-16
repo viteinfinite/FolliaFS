@@ -310,6 +310,13 @@ pub struct LogCommit {
     pub created_at: u64,
     /// The seq this commit reverted; None unless it was made by `revert`.
     pub reverts_seq: Option<u64>,
+    /// True for the save of a live co-editing session (always kind `human`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub live_session: bool,
+    /// On a session save several tokens contributed to: the identities
+    /// after `author`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub co_authors: Vec<String>,
     /// The files it changed (those matching the filter), in path order.
     pub files: Vec<LogFile>,
     /// True when more files matched than are listed.
@@ -626,8 +633,25 @@ mod tests {
         assert_eq!(result.commits[0].files[0].version, 3);
         assert_eq!(result.commits[0].reverts_seq, Some(2));
         assert!(!result.commits[0].files_truncated);
+        assert!(!result.commits[0].live_session);
+        assert!(result.commits[0].co_authors.is_empty());
         assert_eq!(result.next_before_seq, None);
         assert_eq!(result.path.as_deref(), Some("a.md"));
+    }
+
+    #[test]
+    fn log_shows_live_session_saves() {
+        let commit: LogCommit = serde_json::from_value(json!({
+            "seq": 9, "author": "alice-ui", "kind": "human", "message": "Live co-editing",
+            "created_at": 1u64, "reverts_seq": null, "live_session": true, "co_authors": ["admin"],
+            "files": []
+        }))
+        .unwrap();
+        assert!(commit.live_session);
+        assert_eq!(commit.co_authors, vec!["admin".to_string()]);
+        let shown = serde_json::to_value(&commit).unwrap();
+        assert_eq!(shown["live_session"], true);
+        assert_eq!(shown["co_authors"], json!(["admin"]));
     }
 
     #[test]

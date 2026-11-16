@@ -30,6 +30,10 @@ export interface CommitRow {
   created_at: number;
   /** The seq this commit reverted; null unless it was made by `revert`. */
   reverts_seq: number | null;
+  /** The live session this commit saved (src/live/); null for any other commit. */
+  session_id: string | null;
+  /** A session save's contributors after the author; null when there were none. */
+  co_authors: string[] | null;
 }
 
 /** A commit that changed a path, with the version it produced. */
@@ -51,6 +55,10 @@ export type CommitInfo = {
   created_at: number;
   /** The seq a revert commit undid; null for any other commit. */
   reverts_seq: number | null;
+  /** Present on the save of a live co-editing session. */
+  live_session?: true;
+  /** Present on a session save several tokens contributed to: the identities after `author`. */
+  co_authors?: string[];
 };
 
 /** A version of a path produced by one commit. */
@@ -439,11 +447,26 @@ export class NamespaceStore {
     path: string,
     afterVersion: number,
     limit: number,
-  ): { seq: number; version: number; deleted: boolean; author: string | null; kind: string | null }[] {
+  ): {
+    seq: number;
+    version: number;
+    deleted: boolean;
+    author: string | null;
+    kind: string | null;
+    live_session: boolean;
+  }[] {
     return this.sql
-      .exec<{ seq: number; version: number; deleted: number; author: string | null; kind: string | null }>(
+      .exec<{
+        seq: number;
+        version: number;
+        deleted: number;
+        author: string | null;
+        kind: string | null;
+        live_session: number;
+      }>(
         `SELECT file_versions.commit_seq AS seq, file_versions.version AS version,
-                file_versions.content_hash IS NULL AS deleted, commits.author AS author, commits.kind AS kind
+                file_versions.content_hash IS NULL AS deleted, commits.author AS author, commits.kind AS kind,
+                commits.session_id IS NOT NULL AS live_session
            FROM file_versions LEFT JOIN commits ON commits.seq = file_versions.commit_seq
           WHERE file_versions.path = ? AND file_versions.version > ?
           ORDER BY file_versions.version LIMIT ?`,
@@ -452,7 +475,7 @@ export class NamespaceStore {
         limit,
       )
       .toArray()
-      .map((row) => ({ ...row, deleted: row.deleted !== 0 }));
+      .map((row) => ({ ...row, deleted: row.deleted !== 0, live_session: row.live_session !== 0 }));
   }
 
   /** The seq of the commit that produced one version of a path, if it is in history. */
@@ -480,9 +503,23 @@ export class NamespaceStore {
   /** The `commits` row of one seq, without its epoch. */
   getCommit(seq: number): CommitInfo | undefined {
     const rows = this.sql
-      .exec<CommitInfo>("SELECT seq, author, kind, message, created_at, reverts_seq FROM commits WHERE seq = ?", seq)
+      .exec<Omit<CommitInfo, "live_session" | "co_authors"> & { session_id: string | null; co_authors: string | null }>(
+        "SELECT seq, author, kind, message, created_at, reverts_seq, session_id, co_authors FROM commits WHERE seq = ?",
+        seq,
+      )
       .toArray();
-    return rows.length === 0 ? undefined : rows[0];
+    if (rows.length === 0) {
+      return undefined;
+    }
+    const { session_id, co_authors, ...info } = rows[0];
+    const commit: CommitInfo = info;
+    if (session_id !== null) {
+      commit.live_session = true;
+    }
+    if (co_authors !== null) {
+      commit.co_authors = JSON.parse(co_authors) as string[];
+    }
+    return commit;
   }
 
   // -- commits and meta -----------------------------------------------------
@@ -524,7 +561,8 @@ export class NamespaceStore {
 
   insertCommit(commit: CommitRow): void {
     this.sql.exec(
-      "INSERT INTO commits (seq, epoch, author, kind, message, created_at, reverts_seq) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO commits (seq, epoch, author, kind, message, created_at, reverts_seq, session_id, co_authors)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       commit.seq,
       commit.epoch,
       commit.author,
@@ -532,6 +570,8 @@ export class NamespaceStore {
       commit.message,
       commit.created_at,
       commit.reverts_seq,
+      commit.session_id,
+      commit.co_authors === null ? null : JSON.stringify(commit.co_authors),
     );
   }
 

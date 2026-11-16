@@ -31,6 +31,10 @@
 
 set -euo pipefail
 
+# Headed by default: on this machine a headless Chrome quits on its own
+# about 30 s after it starts (scripts/live-e2e.sh too).
+export AGENT_BROWSER_HEADED="${AGENT_BROWSER_HEADED:-1}"
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export FOLLIA_URL="${FOLLIA_URL:-ws://localhost:8787}"
 export FOLLIA_NS="demo"

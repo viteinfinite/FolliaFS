@@ -63,6 +63,7 @@ export class App {
         onClose: (error) => this.end(`Disconnected: ${error.message}`),
         onConnectionChange: (connected) => this.connectionChanged(connected),
       });
+      this.client.onLive((frame) => this.editor?.onLiveFrame(frame));
       const listing = await this.client.list("");
       this.tree.show(listing.entries);
       this.subscription = await this.client.subscribe("", {
@@ -184,6 +185,7 @@ export class App {
       return;
     }
     try {
+      this.client.onLive((frame) => this.editor?.onLiveFrame(frame));
       const listing = await this.client.list("");
       this.tree.show(listing.entries);
     } catch {

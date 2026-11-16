@@ -42,7 +42,7 @@ pub use preconditions::{check_expect, check_folder, content_seq, membership_seq}
 pub use pruned::{parent_prefix, PrunedFolder};
 pub use rebase::{InterveningCommit, RebaseHistory, Rebased, MAX_REBASE_COMMITS};
 pub use regex_edit::regex_replace;
-pub use validation::{parse_rules, Rule, SchemaError, RULES_PATH};
+pub use validation::{parse_rules, rules_cover_path, Rule, SchemaError, RULES_PATH};
 
 /// Version of this crate, reported by the writer's `_info` route.
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

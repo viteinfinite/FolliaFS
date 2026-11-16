@@ -22,7 +22,12 @@ import {
   normalize_prefix,
   paths_visible,
   revert_payload_hash,
+  rules_cover_path,
   unified_diff,
+  ydoc_apply,
+  ydoc_diff_update,
+  ydoc_seed,
+  ydoc_text,
 } from "./wasm/pkg/follia_wasm.js";
 import type {
   BlameLine,
@@ -185,4 +190,66 @@ export function revertPayloadHash(payload: RevertPayload): CoreResult<string> {
  */
 export function blameLines(versions: BlameVersion[]): CoreResult<BlameLine[]> {
   return parseResult(callCore(() => blame_lines(JSON.stringify(versions))));
+}
+
+/**
+ * Whether `path` has a JSON Schema under the rules file's content
+ * (crates/follia-core/src/validation.rs): such files never go live. A rules
+ * file that does not parse covers every path.
+ */
+export function rulesCoverPath(rulesContent: string, path: string): boolean {
+  return callCore(() => rules_cover_path(rulesContent, path));
+}
+
+// -- live co-editing documents (crates/follia-ydoc) ---------------------------
+//
+// A session document crosses the boundary as bytes: its encoded state (a
+// Yjs v1 update recreating the whole document). Malformed bytes throw a
+// plain Error (not a trap).
+
+/** A new session document holding `text`, as its encoded state. */
+export function ydocSeed(text: string): Uint8Array {
+  return callCore(() => ydoc_seed(text));
+}
+
+/** A session document after updates: its encoded state and its text's UTF-8 size. */
+export interface YdocApplied {
+  state: Uint8Array;
+  textBytes: number;
+}
+
+/** Applies `updates` in order to `state`; throws when one is malformed. */
+export function ydocApply(state: Uint8Array, updates: Uint8Array[]): YdocApplied {
+  return callCore(() => {
+    const applied = ydoc_apply(state, frameUpdates(updates));
+    try {
+      return { state: applied.state, textBytes: applied.text_bytes };
+    } finally {
+      applied.free();
+    }
+  });
+}
+
+/** The text of a session document. */
+export function ydocText(state: Uint8Array): string {
+  return callCore(() => ydoc_text(state));
+}
+
+/** An update turning the document's text into `text` (one minimal replacement). */
+export function ydocDiffUpdate(state: Uint8Array, text: string): Uint8Array {
+  return callCore(() => ydoc_diff_update(state, text));
+}
+
+/** The updates as one buffer, each preceded by its length (little-endian u32). */
+function frameUpdates(updates: Uint8Array[]): Uint8Array {
+  const total = updates.reduce((sum, update) => sum + 4 + update.length, 0);
+  const framed = new Uint8Array(total);
+  const view = new DataView(framed.buffer);
+  let offset = 0;
+  for (const update of updates) {
+    view.setUint32(offset, update.length, true);
+    framed.set(update, offset + 4);
+    offset += 4 + update.length;
+  }
+  return framed;
 }

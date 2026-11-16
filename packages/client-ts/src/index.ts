@@ -21,6 +21,7 @@ export {
   MatchCountError,
   NotFoundError,
   SnapshotExpiredError,
+  StaleSessionError,
   TooLargeError,
   TransportError,
 } from "./errors.js";

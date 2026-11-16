@@ -194,6 +194,13 @@ h3 {
   color: var(--error);
 }
 
+/* Co-editing live: the status reads as a badge. */
+.status.live {
+  padding: 0 0.5em;
+  border: 1px solid currentColor;
+  border-radius: 1em;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 260px 1fr;

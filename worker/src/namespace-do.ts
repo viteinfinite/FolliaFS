@@ -25,9 +25,15 @@
 // connection ends with its socket; the others end at their expiry, on the
 // alarm.
 //
-// The alarm (src/alarm.ts) is shared by idempotency expiry, lease expiry
-// and history pruning (src/history/), and is armed only when one of them
-// has work.
+// Live co-editing (src/live/): while two or more sockets edit the same
+// file, it has a Yjs session; updates are stored on receipt and the alarm
+// saves the merged text every 15 s. Editors and sessions live in SQLite.
+// After a restart (sockets gone), sessions left with fewer than two
+// editors are saved and ended; after hibernation they simply go on.
+//
+// The alarm (src/alarm.ts) is shared by idempotency expiry, lease expiry,
+// history pruning (src/history/) and live session saves, and is armed only
+// when one of them has work.
 //
 // Epochs (contract point 11): once per instance, before handling anything,
 // the object asks the control plane for its namespace's epoch and adopts it
@@ -56,7 +62,12 @@ import { onEpochChanged } from "./epoch";
 import { readHistorySettings, readHistoryState } from "./history/settings";
 import { type LeaseEvent, publishLeaseEvents, released } from "./leases/events";
 import { takeConnectionLeases } from "./leases/store";
+import { LiveDocs } from "./live/docs";
+import { closeEditorConnection } from "./live/ops";
+import { type LiveContext, recoverSessions } from "./live/sessions";
+import { removeConnection as removeEditorConnection } from "./live/store";
 import { handleFrame, type MessageContext } from "./messages";
+import type { Outgoing } from "./outbox";
 import { ALL_PATHS, type AuthenticatedCaller, isObject } from "./protocol";
 import { hasSchema, migrate } from "./schema";
 import { assetSeqs, type AssetSeqs, currentSiteFile, type CurrentSiteFile, snapshotFile, type SnapshotFile } from "./site/queries";
@@ -107,6 +118,8 @@ export class NamespaceDO extends DurableObject<Env> {
   private readonly store: NamespaceStore;
   /** Subscriptions of the open sockets: SQLite, with an index loaded on first use. */
   private readonly subscriptions: SubscriptionRegistry;
+  /** The merged documents of live sessions, rebuilt from SQLite on first use. */
+  private readonly docs: LiveDocs;
   /** True once this instance has compared its epoch with the control plane's. */
   private epochChecked = false;
   /** True once the namespace has been created: its database has a schema. */
@@ -116,6 +129,7 @@ export class NamespaceDO extends DurableObject<Env> {
     super(ctx, env);
     this.store = new NamespaceStore(ctx.storage.sql, new ContentCache());
     this.subscriptions = new SubscriptionRegistry(ctx.storage.sql);
+    this.docs = new LiveDocs(ctx.storage.sql);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     ctx.blockConcurrencyWhile(async () => {
       // Reading sqlite_master writes nothing: an object that was never
@@ -129,7 +143,32 @@ export class NamespaceDO extends DurableObject<Env> {
       if (namespace !== undefined) {
         await this.syncEpoch(namespace);
       }
+      await this.recoverLiveSessions();
     });
+  }
+
+  /**
+   * Live sessions after a (re)start: editors whose socket is gone are
+   * dropped, and sessions left with fewer than two editors saved and
+   * ended (src/live/sessions.ts). Woken from hibernation, every socket is
+   * still there and nothing changes.
+   */
+  private async recoverLiveSessions(): Promise<void> {
+    const liveConnIds = new Set<string>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = attachmentOf(ws);
+      if (attachment !== undefined) {
+        liveConnIds.add(attachment.conn_id);
+      }
+    }
+    const ctx = this.liveContext();
+    recoverSessions(ctx, liveConnIds);
+    this.deliver(ctx.outbox);
+    await armAlarm(this.ctx.storage);
+  }
+
+  private liveContext(): LiveContext {
+    return { storage: this.ctx.storage, store: this.store, docs: this.docs, outbox: [], now: Date.now() };
   }
 
   /**
@@ -304,8 +343,9 @@ export class NamespaceDO extends DurableObject<Env> {
       caller: connection.caller,
       connId: attachment.conn_id,
       subscriptions: this.subscriptions,
+      docs: this.docs,
       revokedTokenIds: [],
-      committedSeqs: [],
+      outbox: [],
       followUps: [],
       leaseEvents: [],
     };
@@ -317,14 +357,39 @@ export class NamespaceDO extends DurableObject<Env> {
     for (const frame of context.followUps) {
       ws.send(JSON.stringify(frame));
     }
-    for (const seq of context.committedSeqs) {
-      this.publish(seq);
-    }
+    this.deliver(context.outbox);
     this.publishLeases(context.leaseEvents);
     for (const tokenId of context.revokedTokenIds) {
       this.closeSocketsOf(tokenId);
     }
     await armAlarm(this.ctx.storage);
+  }
+
+  /** Sends what an operation left to send, in order (src/outbox.ts). */
+  private deliver(outbox: Outgoing[]): void {
+    for (const item of outbox) {
+      if (item.type === "change") {
+        this.publish(item.seq);
+      } else {
+        this.sendTo(item.connIds, item.frame);
+      }
+    }
+  }
+
+  /** Sends one frame to the open sockets of these connections. */
+  private sendTo(connIds: string[], frame: unknown): void {
+    const wanted = new Set(connIds);
+    const text = JSON.stringify(frame);
+    for (const ws of this.ctx.getWebSockets()) {
+      const connId = attachmentOf(ws)?.conn_id;
+      if (connId !== undefined && wanted.has(connId) && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(text);
+        } catch {
+          // Closing under us: its close handler forgets it.
+        }
+      }
+    }
   }
 
   /** Sends the change frame of commit `seq` to every subscribed socket. */
@@ -342,26 +407,31 @@ export class NamespaceDO extends DurableObject<Env> {
 
   /** Runs the alarm tasks that are due, then sets the alarm for the next one. */
   async alarm(): Promise<void> {
-    const effects = runDueTasks(this.ctx.storage, Date.now());
+    const effects = runDueTasks({ storage: this.ctx.storage, store: this.store, docs: this.docs }, Date.now());
     this.publishLeases(released(effects.releasedLeases));
+    this.deliver(effects.outbox);
     await armAlarm(this.ctx.storage);
   }
 
-  webSocketClose(ws: WebSocket, code: number, reason: string): void {
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     this.forget(ws);
     // Complete the closing handshake. 1005 ("no status") and 1006
     // ("abnormal") are reserved and cannot be sent back.
     const reply = code === 1005 || code === 1006 ? 1000 : code;
     ws.close(reply, reason);
+    await armAlarm(this.ctx.storage);
   }
 
-  webSocketError(ws: WebSocket): void {
+  async webSocketError(ws: WebSocket): Promise<void> {
     this.forget(ws);
+    await armAlarm(this.ctx.storage);
   }
 
   /**
-   * Forgets a socket's connection and, with it, its subscriptions and the
-   * leases bound to it (subscribers are told those are released).
+   * Forgets a socket's connection and, with it, its subscriptions, the
+   * leases bound to it (subscribers are told those are released) and the
+   * files it was editing (a session left with one editor saves and ends).
+   * The callers arm the alarm: a session whose save failed must retry.
    */
   private forget(ws: WebSocket): void {
     const attachment = attachmentOf(ws);
@@ -371,6 +441,9 @@ export class NamespaceDO extends DurableObject<Env> {
       this.subscriptions.removeConnection(attachment.conn_id);
       const paths = takeConnectionLeases(sql, attachment.conn_id, Date.now());
       this.publishLeases(released(paths));
+      const ctx = this.liveContext();
+      closeEditorConnection(ctx, removeEditorConnection(sql, attachment.conn_id));
+      this.deliver(ctx.outbox);
     }
   }
 
@@ -393,6 +466,8 @@ export class NamespaceDO extends DurableObject<Env> {
     this.forget(ws);
     ws.send(JSON.stringify({ op: "forbidden", message }));
     ws.close(TOKEN_REFUSED_CLOSE_CODE, "forbidden");
+    // A session it left may need its save retried.
+    void armAlarm(this.ctx.storage);
   }
 
   /** Closes every socket opened with a token that was just revoked. */
@@ -438,8 +513,9 @@ export class NamespaceDO extends DurableObject<Env> {
       onEpochChanged(storage.sql);
       storage.sql.exec("DELETE FROM connections");
     });
-    // onEpochChanged cleared the subscriptions table under the registry.
+    // onEpochChanged cleared the subscriptions and live tables under these.
     this.subscriptions.invalidate();
+    this.docs.clear();
     const notice = JSON.stringify({ op: "epoch_changed", epoch });
     for (const ws of this.ctx.getWebSockets()) {
       ws.send(notice);

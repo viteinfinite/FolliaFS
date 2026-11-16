@@ -29,12 +29,17 @@ const CP10_NAMESPACES = Array.from({ length: 48 }, (_, index) => `cp10-${index +
 // that creates files or tokens gets its own.
 const UI_NAMESPACES = Array.from({ length: 6 }, (_, index) => `ui-${index + 1}`);
 
+// Namespaces of test/live.test.ts (live co-editing, CP14): each test gets
+// its own, since sessions, the save alarm and epoch changes are
+// namespace-wide.
+const LIVE_NAMESPACES = Array.from({ length: 32 }, (_, index) => `live-${index + 1}`);
+
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,
 // `epoch-*` for epoch changes, `site-*` for web serving, `audit-*` for the
 // audit ops, `cp8-*` for tokens, path scopes, validation and creation,
 // `sub-*` for the change stream, `cp10-*` for leases, rebase and pruning,
-// `ui-*` for the editing UI.
+// `ui-*` for the editing UI, `live-*` for live co-editing.
 const TEST_TOKENS = {
   "test-agent-token": {
     identity: "test-agent",
@@ -50,6 +55,7 @@ const TEST_TOKENS = {
       ...CP8_NAMESPACES,
       ...SUB_NAMESPACES,
       ...CP10_NAMESPACES,
+      ...LIVE_NAMESPACES,
     ],
   },
   "test-human-token": {
@@ -66,6 +72,7 @@ const TEST_TOKENS = {
       ...SUB_NAMESPACES,
       ...CP10_NAMESPACES,
       ...UI_NAMESPACES,
+      ...LIVE_NAMESPACES,
     ],
   },
   "test-reader-token": {
@@ -73,7 +80,7 @@ const TEST_TOKENS = {
     kind: "human",
     admin: false,
     access: "read",
-    namespaces: ["demo", "test", ...SUB_NAMESPACES, ...CP10_NAMESPACES],
+    namespaces: ["demo", "test", ...SUB_NAMESPACES, ...CP10_NAMESPACES, ...LIVE_NAMESPACES],
   },
   "test-admin-token": {
     identity: "test-admin",
@@ -89,6 +96,7 @@ const TEST_TOKENS = {
       ...SUB_NAMESPACES,
       ...CP10_NAMESPACES,
       ...UI_NAMESPACES,
+      ...LIVE_NAMESPACES,
     ],
   },
   "test-other-token": {

@@ -23,6 +23,10 @@ import type {
   LeaseResult,
   LeasesResult,
   ListResult,
+  LiveCloseResult,
+  LiveFrame,
+  LiveOpenResult,
+  LiveUpdateResult,
   LogRequest,
   LogResult,
   ReadOptions,
@@ -81,6 +85,7 @@ export class FolliaClient {
   /** Why the client stopped for good; null while it is running. */
   private stopped: Error | null = null;
   private latestHello: Hello | null = null;
+  private readonly liveListeners = new Set<(frame: LiveFrame) => void>();
 
   constructor(private readonly options: ConnectOptions) {
     this.backoff = new Backoff(options.reconnect);
@@ -155,6 +160,32 @@ export class FolliaClient {
   /** The live leases under a prefix ("" for all) that the token can see. */
   leases(prefix = ""): Promise<LeasesResult> {
     return this.request("leases", { prefix }) as Promise<LeasesResult>;
+  }
+
+  // -- live co-editing ------------------------------------------------------
+  //
+  // Registrations live on the server with this connection: after a
+  // reconnect, open the files again (`onConnectionChange(true)`).
+
+  /** Starts editing `path`: joins its live session when another editor has it open. */
+  liveOpen(path: string): Promise<LiveOpenResult> {
+    return this.request("live_open", { path }) as Promise<LiveOpenResult>;
+  }
+
+  /** Stops editing `path`. */
+  liveClose(path: string): Promise<LiveCloseResult> {
+    return this.request("live_close", { path }) as Promise<LiveCloseResult>;
+  }
+
+  /** Sends one Yjs update (format v1, base64) made in `sessionId`; resolves once it is stored. */
+  liveUpdate(path: string, sessionId: string, update: string): Promise<LiveUpdateResult> {
+    return this.request("live_update", { path, session_id: sessionId, update }) as Promise<LiveUpdateResult>;
+  }
+
+  /** Receives every live frame of this client's connections; returns a function that stops it. */
+  onLive(listener: (frame: LiveFrame) => void): () => void {
+    this.liveListeners.add(listener);
+    return () => this.liveListeners.delete(listener);
   }
 
   /**
@@ -348,8 +379,14 @@ export class FolliaClient {
     }
   }
 
-  /** Routes a change or lease frame to every subscription it names, a resync to its one subscription. */
+  /** Routes a change or lease frame to every subscription it names, a resync to its one subscription, live frames to their listeners. */
   private handleEvent(event: ServerEvent): void {
+    if (event.op.startsWith("live_")) {
+      for (const listener of this.liveListeners) {
+        listener(event as unknown as LiveFrame);
+      }
+      return;
+    }
     if (event.op === "lease" || event.op === "lease_released") {
       const lease = event as unknown as LeaseEvent;
       for (const subscription of this.subscriptions) {

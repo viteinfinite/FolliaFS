@@ -269,6 +269,61 @@ pub fn unified_diff(old: &str, new: &str, old_label: &str, new_label: &str) -> S
     follia_core::unified_diff(old, new, old_label, new_label)
 }
 
+/// Whether `path` has a JSON Schema under the rules file's content
+/// `rules_content`: such files never get a live co-editing session. A rules
+/// file that does not parse covers every path.
+#[wasm_bindgen]
+pub fn rules_cover_path(rules_content: &str, path: &str) -> bool {
+    follia_core::rules_cover_path(rules_content, path)
+}
+
+// -- live co-editing (crates/follia-ydoc) ------------------------------------
+//
+// Yjs documents cross the boundary as bytes: an encoded state (a v1 update
+// recreating the whole document) and updates. Several updates are passed
+// at once as one buffer, each preceded by its length (little-endian u32).
+// Bad bytes throw an Error; nothing panics on client input.
+
+/// A new session document whose text is `text`, as its encoded state.
+#[wasm_bindgen]
+pub fn ydoc_seed(text: &str) -> Vec<u8> {
+    follia_ydoc::seed(text)
+}
+
+/// A session document after updates: its encoded state, and its text's
+/// size in UTF-8 bytes. Read the fields, then call `free()`.
+#[wasm_bindgen(getter_with_clone)]
+pub struct YdocApplied {
+    pub state: Vec<u8>,
+    pub text_bytes: u32,
+}
+
+/// Applies the framed `updates` to the document `state`, in order, and
+/// returns the merged (compacted) document. Throws on a malformed update.
+#[wasm_bindgen]
+pub fn ydoc_apply(state: &[u8], updates: &[u8]) -> Result<YdocApplied, JsError> {
+    let applied = follia_ydoc::split_framed(updates)
+        .and_then(|updates| follia_ydoc::apply_updates(state, &updates))
+        .map_err(|error| JsError::new(&error.to_string()))?;
+    Ok(YdocApplied {
+        state: applied.state,
+        text_bytes: u32::try_from(applied.text_bytes).unwrap_or(u32::MAX),
+    })
+}
+
+/// The text of the document `state`. Throws when the state is malformed.
+#[wasm_bindgen]
+pub fn ydoc_text(state: &[u8]) -> Result<String, JsError> {
+    follia_ydoc::text(state).map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// An update turning the text of the document `state` into `new_text` (one
+/// minimal replacement, UTF-16 offsets). Throws when the state is malformed.
+#[wasm_bindgen]
+pub fn ydoc_diff_update(state: &[u8], new_text: &str) -> Result<Vec<u8>, JsError> {
+    follia_ydoc::diff_update(state, new_text).map_err(|error| JsError::new(&error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +517,33 @@ mod tests {
             json!({"ok": [{"seq": 1, "line": "a"}, {"seq": 2, "line": "c"}]})
         );
         assert_eq!(parse(&blame_lines("{"))["err"]["status"], "invalid");
+    }
+
+    fn framed(updates: &[&[u8]]) -> Vec<u8> {
+        updates
+            .iter()
+            .flat_map(|update| [&(update.len() as u32).to_le_bytes()[..], update].concat())
+            .collect()
+    }
+
+    #[test]
+    fn ydoc_functions_cross_the_boundary() {
+        let state = ydoc_seed("Caffè ☕");
+        assert_eq!(ydoc_text(&state).unwrap(), "Caffè ☕");
+        let update = ydoc_diff_update(&state, "Caffè ☕ e 🎻").unwrap();
+        let applied = ydoc_apply(&state, &framed(&[&update, &update])).unwrap();
+        assert_eq!(ydoc_text(&applied.state).unwrap(), "Caffè ☕ e 🎻");
+        assert_eq!(applied.text_bytes as usize, "Caffè ☕ e 🎻".len());
+        // No updates: the same document.
+        let same = ydoc_apply(&state, &[]).unwrap();
+        assert_eq!(ydoc_text(&same.state).unwrap(), "Caffè ☕");
+    }
+
+    #[test]
+    fn rules_cover_path_crosses_the_boundary() {
+        let rules = r#"{"rules": [{"paths": ["data/*.json"], "schema": ".follia/s.json"}]}"#;
+        assert!(rules_cover_path(rules, "data/prices.json"));
+        assert!(!rules_cover_path(rules, "talks/a.md"));
     }
 
     #[test]

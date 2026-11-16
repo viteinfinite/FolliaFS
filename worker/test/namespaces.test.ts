@@ -67,7 +67,7 @@ describe("POST /v1/ns/:ns/_admin/create", () => {
 
     const info = await SELF.fetch(`${BASE_URL}/v1/ns/${namespace}/_info`);
     expect(info.status).toBe(200);
-    expect(await info.json()).toMatchObject({ namespace, schema_version: 6, head_seq: 0 });
+    expect(await info.json()).toMatchObject({ namespace, schema_version: 7, head_seq: 0 });
 
     const socket = await rawUpgrade(namespace, { Authorization: `Bearer ${AGENT_TOKEN}` });
     expect(socket.status).toBe(101);

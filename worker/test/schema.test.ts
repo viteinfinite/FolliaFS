@@ -29,10 +29,13 @@ describe("schema", () => {
       "files",
       "idempotency",
       "leases",
+      "live_editors",
       "meta",
       "pruned_folders",
       "subscriptions",
       "tokens",
+      "ydoc_sessions",
+      "ydoc_updates",
     ]);
   });
 
@@ -45,9 +48,9 @@ describe("schema", () => {
       { key: "history_budget_bytes", value: "2147483648" },
       { key: "history_floor_seq", value: "0" },
       { key: "namespace", value: "schema-meta" },
-      { key: "schema_version", value: "6" },
+      { key: "schema_version", value: "7" },
     ]);
-    expect(SCHEMA_VERSION).toBe(6);
+    expect(SCHEMA_VERSION).toBe(7);
   });
 
   it("gives files a created_seq column", async () => {
@@ -60,14 +63,24 @@ describe("schema", () => {
     expect(columns).toEqual(["path", "content_hash", "version", "deleted", "commit_seq", "created_seq"]);
   });
 
-  it("gives commits a reverts_seq column", async () => {
+  it("gives commits reverts_seq, session_id and co_authors columns", async () => {
     const columns = await runInDurableObject(await created("schema-commits"), (_instance, state) =>
       state.storage.sql
         .exec<{ name: string }>("SELECT name FROM pragma_table_info('commits') ORDER BY cid")
         .toArray()
         .map((row) => row.name),
     );
-    expect(columns).toEqual(["seq", "epoch", "author", "kind", "message", "created_at", "reverts_seq"]);
+    expect(columns).toEqual([
+      "seq",
+      "epoch",
+      "author",
+      "kind",
+      "message",
+      "created_at",
+      "reverts_seq",
+      "session_id",
+      "co_authors",
+    ]);
   });
 
   it("gives connections only a connection id, the caller and its token", async () => {
@@ -136,7 +149,7 @@ describe("schema", () => {
       };
     });
     expect(result).toEqual({
-      version: "6",
+      version: "7",
       connection: [{ identity: "alice", paths: '["**"]', token_id: null, expires_at: null }],
       tokens: 0,
     });
@@ -160,7 +173,7 @@ describe("schema", () => {
         .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
         .one().value;
     });
-    expect(version).toBe("6");
+    expect(version).toBe("7");
   });
 
   it("upgrades a version 4 namespace with a subscriptions table", async () => {
@@ -180,7 +193,7 @@ describe("schema", () => {
           .map((row) => row.name),
       };
     });
-    expect(result).toEqual({ version: "6", columns: ["conn_id", "id", "prefix", "created_at"] });
+    expect(result).toEqual({ version: "7", columns: ["conn_id", "id", "prefix", "created_at"] });
   });
 
   it("upgrades a version 5 namespace with the lease and pruning tables, keeping its files", async () => {
@@ -208,17 +221,58 @@ describe("schema", () => {
       };
     });
     expect(result).toEqual({
-      version: "6",
+      version: "7",
       files: 1,
       leases: ["path", "holder", "expires_at", "conn_id"],
       pruned: ["prefix", "max_seq", "max_child_version"],
       candidates: ["hash"],
     });
   });
+
+  it("upgrades a version 6 namespace with the live session tables, keeping its commits", async () => {
+    const result = await runInDurableObject(await created("schema-upgrade-v6"), (_instance, state) => {
+      const sql = state.storage.sql;
+      // Take the namespace back to version 6, as CP10 left it, with a commit.
+      dropVersion7Tables(sql);
+      sql.exec("UPDATE meta SET value = '6' WHERE key = 'schema_version'");
+      sql.exec("INSERT INTO commits (seq, epoch, author, kind, message, created_at) VALUES (1, 1, 'alice', 'human', 'm', 1)");
+
+      migrate(state.storage);
+      const columns = (table: string) =>
+        sql
+          .exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`)
+          .toArray()
+          .map((row) => row.name);
+      return {
+        version: sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'").one().value,
+        commit: sql.exec("SELECT author, session_id, co_authors FROM commits").toArray(),
+        sessions: columns("ydoc_sessions"),
+        updates: columns("ydoc_updates"),
+        editors: columns("live_editors"),
+      };
+    });
+    expect(result).toEqual({
+      version: "7",
+      commit: [{ author: "alice", session_id: null, co_authors: null }],
+      sessions: ["path", "session_id", "base_version", "state", "dirty_since", "contributors", "created_at"],
+      updates: ["session_id", "seq", "bytes"],
+      editors: ["path", "conn_id", "identity", "opened_at"],
+    });
+  });
 });
+
+/** Takes a namespace's tables back to before version 7. */
+function dropVersion7Tables(sql: SqlStorage): void {
+  sql.exec("DROP TABLE ydoc_sessions");
+  sql.exec("DROP TABLE ydoc_updates");
+  sql.exec("DROP TABLE live_editors");
+  sql.exec("ALTER TABLE commits DROP COLUMN session_id");
+  sql.exec("ALTER TABLE commits DROP COLUMN co_authors");
+}
 
 /** Takes a namespace's tables back to before version 6. */
 function dropVersion6Tables(sql: SqlStorage): void {
+  dropVersion7Tables(sql);
   sql.exec("DROP TABLE leases");
   sql.exec("DROP TABLE pruned_folders");
   sql.exec("DROP TABLE blob_gc_candidates");

@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 follia-core = { path = "../follia-core" }
+follia-ydoc = { path = "../follia-ydoc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Must match the installed `wasm-bindgen` CLI exactly.

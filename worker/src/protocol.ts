@@ -99,6 +99,31 @@ export interface SubscriptionNotFound {
   subscription_id: string;
 }
 
+/**
+ * An outside write to a file being co-edited live, refused because the
+ * session's latest text could not be saved first (src/live/sessions.ts).
+ */
+export interface LiveSessionConflict {
+  status: "conflict";
+  scope: "live_session";
+  path: string;
+  message: string;
+}
+
+/**
+ * A live update named a session that is not the file's current one (it
+ * ended, the object restarted, the epoch changed), or came from a socket
+ * that is not editing the file: the editor must reload from the current
+ * version, never replay its old updates into another session.
+ */
+export interface StaleSession {
+  status: "stale_session";
+  message: string;
+  path: string;
+  /** The file's current session, or null when it has none. */
+  session_id: string | null;
+}
+
 /** The `error` of a response: a core error, possibly enriched, or a protocol-level error. */
 export type ErrorBody =
   | FolliaError
@@ -109,6 +134,8 @@ export type ErrorBody =
   | CommitNotFound
   | TokenNotFound
   | SubscriptionNotFound
+  | LiveSessionConflict
+  | StaleSession
   | InternalError;
 
 /**

@@ -10,6 +10,11 @@ import { staticIdentities } from "./auth";
 import { checkRequestEpoch } from "./epoch";
 import type { LeaseEvent } from "./leases/events";
 import { lease, type LeaseCaller, leases, release } from "./leases/ops";
+import type { LiveDocs } from "./live/docs";
+import { guardOutsideWrite, touchedByCommit, touchedByRevert } from "./live/guard";
+import { liveClose, liveOpen, liveUpdate } from "./live/ops";
+import type { LiveContext } from "./live/sessions";
+import type { Outgoing } from "./outbox";
 import { batch } from "./ops/batch";
 import { blame } from "./ops/blame";
 import { commit, type CommitResult } from "./ops/commit";
@@ -43,11 +48,14 @@ export interface MessageContext {
    * once the reply has been sent.
    */
   revokedTokenIds: string[];
+  /** The live session documents (src/live/docs.ts). */
+  docs: LiveDocs;
   /**
-   * Filled by `commit` and `revert` (not by a replayed retry): the seqs the
-   * namespace announces to subscribers once the reply has been sent.
+   * Filled by `commit` and `revert` (not by a replayed retry), live session
+   * saves and the live ops: the commits announced to subscribers and the
+   * frames sent to live editors once the reply has been sent, in order.
    */
-  committedSeqs: number[];
+  outbox: Outgoing[];
   /**
    * Filled by `subscribe`: frames (backlog, resync) sent on this socket
    * right after the reply, before anything else.
@@ -91,13 +99,17 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     case "batch":
       return batch(context.store, context.caller, args);
     case "commit":
-      return announced(commit(context.storage, context.store, context.caller, args), context);
+      return guardOutsideWrite(liveContext(context), context.caller, args, touchedByCommit(args), () =>
+        announced(commit(context.storage, context.store, context.caller, args), context),
+      );
     case "log":
       return log(context.store, context.caller, args);
     case "blame":
       return blame(context.store, context.caller, args);
     case "revert":
-      return announced(revert(context.storage, context.store, context.caller, args), context);
+      return guardOutsideWrite(liveContext(context), context.caller, args, touchedByRevert(context.store, args), () =>
+        announced(revert(context.storage, context.store, context.caller, args), context),
+      );
     case "subscribe": {
       const subscriber = { connId: context.connId, caller: context.caller };
       const outcome = subscribe(context.store, context.subscriptions, subscriber, args);
@@ -118,6 +130,12 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     }
     case "leases":
       return leases(context.storage.sql, leaseCaller(context), args);
+    case "live_open":
+      return liveOpen(liveContext(context), editorOf(context), args);
+    case "live_close":
+      return liveClose(liveContext(context), editorOf(context), args);
+    case "live_update":
+      return liveUpdate(liveContext(context), editorOf(context), args);
     case "token_create":
       return tokenCreate(context.storage.sql, context.caller, args, Date.now(), staticIdentities(context.env));
     case "token_list":
@@ -139,9 +157,17 @@ function leaseCaller(context: MessageContext): LeaseCaller {
 /** Records a new commit for the change stream; a replayed retry announces nothing. */
 function announced(result: CommitResult, context: MessageContext): CommitResult {
   if (result.replayed !== true) {
-    context.committedSeqs.push(result.seq);
+    context.outbox.push({ type: "change", seq: result.seq });
   }
   return result;
+}
+
+function liveContext(context: MessageContext): LiveContext {
+  return { storage: context.storage, store: context.store, docs: context.docs, outbox: context.outbox, now: Date.now() };
+}
+
+function editorOf(context: MessageContext): { caller: AuthenticatedCaller; connId: string } {
+  return { caller: context.caller, connId: context.connId };
 }
 
 /** Parses a frame into its id and the rest of the request. */

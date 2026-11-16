@@ -63,6 +63,15 @@ export class SnapshotExpiredError extends FolliaError {
   override name = "SnapshotExpiredError";
 }
 
+/**
+ * A live update named a session that is no longer the file's session (it
+ * ended, the server restarted, the namespace was restored): reload the
+ * file and open it again; never replay old updates into a new session.
+ */
+export class StaleSessionError extends FolliaError {
+  override name = "StaleSessionError";
+}
+
 /** The server failed unexpectedly; details stay in its logs. */
 export class InternalServerError extends FolliaError {
   override name = "InternalServerError";
@@ -94,6 +103,7 @@ const ERROR_CLASSES: Record<string, new (body: ErrorBody) => FolliaError> = {
   match_count: MatchCountError,
   epoch_changed: EpochChangedError,
   snapshot_expired: SnapshotExpiredError,
+  stale_session: StaleSessionError,
   internal: InternalServerError,
 };
 

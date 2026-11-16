@@ -26,6 +26,8 @@ export interface Change {
   message: string;
   created_at: number;
   reverts_seq: number | null;
+  live_session?: true;
+  co_authors?: string[];
   /** Every file the commit changed, in path order. */
   files: ChangedFile[];
 }
@@ -41,6 +43,10 @@ export interface ChangeFrame {
   message: string;
   created_at: number;
   reverts_seq: number | null;
+  /** Present on the save of a live co-editing session. */
+  live_session?: true;
+  /** Present on a session save several tokens contributed to: the identities after `author`. */
+  co_authors?: string[];
   files: ChangedFile[];
   /** Present when more than MAX_FRAME_FILES files matched: list the prefix to see them all. */
   files_truncated?: true;
@@ -94,6 +100,12 @@ export function changeFrameFor(change: Change, subscriptions: Subscription[], sc
     reverts_seq: change.reverts_seq,
     files: visible.slice(0, MAX_FRAME_FILES),
   };
+  if (change.live_session === true) {
+    frame.live_session = true;
+  }
+  if (change.co_authors !== undefined) {
+    frame.co_authors = change.co_authors;
+  }
   if (visible.length > MAX_FRAME_FILES) {
     frame.files_truncated = true;
   }

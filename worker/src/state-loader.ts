@@ -167,8 +167,7 @@ function loadRebaseHistory(store: NamespaceStore, path: string, expected: number
     author: row.author,
     kind: commitKind(row.kind),
     deleted: row.deleted,
-    // Set for live co-editing saves once they exist (CP14).
-    live_session: false,
+    live_session: row.live_session,
   }));
   return { expected_seq: store.versionSeq(path, expected) ?? null, commits };
 }

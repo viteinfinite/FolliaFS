@@ -10,7 +10,9 @@ import {
   FolliaError,
   ForbiddenError,
   InvalidError,
+  type LiveFrame,
   type Resync,
+  StaleSessionError,
   TransportError,
 } from "../src/index.js";
 import { type FakeConnection, FakeServer, type Frame } from "./fake-server.js";
@@ -384,5 +386,37 @@ describe("a refused token", () => {
     await vi.waitFor(() => expect(closes).toHaveLength(1));
     expect(closes[0]).toBeInstanceOf(ForbiddenError);
     await expect(follia.read(["a.md"])).rejects.toBeInstanceOf(ForbiddenError);
+  });
+});
+
+describe("live co-editing", () => {
+  it("sends the live ops and routes live frames to their listeners", async () => {
+    const [follia, connection] = await connectClient();
+    const frames: LiveFrame[] = [];
+    const stop = follia.onLive((frame) => frames.push(frame));
+
+    const opened = follia.liveOpen("talks/a.md");
+    const openRequest = await connection.nextRequest();
+    expect(openRequest).toMatchObject({ op: "live_open", path: "talks/a.md" });
+    connection.reply(openRequest, { path: "talks/a.md", live: true, editors: 1, session: null });
+    expect(await opened).toEqual({ path: "talks/a.md", live: true, editors: 1, session: null });
+
+    const start = { op: "live_start", path: "talks/a.md", session_id: "s1", base_version: 7, state: "AA==" };
+    connection.send(start);
+    const sent = follia.liveUpdate("talks/a.md", "s1", "AQID");
+    const updateRequest = await connection.nextRequest();
+    expect(updateRequest).toMatchObject({ op: "live_update", path: "talks/a.md", session_id: "s1", update: "AQID" });
+    connection.fail(updateRequest, { status: "stale_session", path: "talks/a.md", session_id: null, message: "reload" });
+    await expect(sent).rejects.toBeInstanceOf(StaleSessionError);
+    expect(frames).toEqual([start]);
+
+    stop();
+    connection.send({ ...start, session_id: "s2" });
+    const closed = follia.liveClose("talks/a.md");
+    const closeRequest = await connection.nextRequest();
+    expect(closeRequest).toMatchObject({ op: "live_close", path: "talks/a.md" });
+    connection.reply(closeRequest, { path: "talks/a.md", closed: true });
+    await closed;
+    expect(frames).toEqual([start]);
   });
 });

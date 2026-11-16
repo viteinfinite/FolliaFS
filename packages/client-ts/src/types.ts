@@ -235,3 +235,80 @@ export interface SubscribeReply {
   /** How many backlog change frames follow the reply. */
   backlog: number;
 }
+
+// -- live co-editing (spec "Live co-editing (Yjs)") ---------------------------
+
+/** A live session to join: its document is a Yjs v1 update, base64. */
+export interface LiveSession {
+  session_id: string;
+  /** The file version the session was seeded from (or last saved as). */
+  base_version: number;
+  state: string;
+}
+
+/** The reply to `liveOpen`. */
+export interface LiveOpenResult {
+  path: string;
+  /** False when the file never goes live (`.follia/`, or a JSON Schema covers it): stay in plain mode. */
+  live: boolean;
+  /** Sockets editing the file, this one included. */
+  editors: number;
+  /** The session to join; null while this is the only editor. */
+  session: LiveSession | null;
+}
+
+export interface LiveCloseResult {
+  path: string;
+  closed: boolean;
+}
+
+export interface LiveUpdateResult {
+  path: string;
+  session_id: string;
+}
+
+/** A session started on a file this connection edits. */
+export interface LiveStartFrame extends LiveSession {
+  op: "live_start";
+  path: string;
+}
+
+/** Another editor's update, as the server received it. */
+export interface LiveUpdateFrame {
+  op: "live_update";
+  path: string;
+  session_id: string;
+  update: string;
+}
+
+/** The session's text was saved as a new file version. */
+export interface LiveSavedFrame {
+  op: "live_saved";
+  path: string;
+  session_id: string;
+  seq: number;
+  version: number;
+  content_hash: string;
+  author: string;
+  co_authors: string[];
+}
+
+/** A save was refused; the session keeps its text and tries again. */
+export interface LiveSaveFailedFrame {
+  op: "live_save_failed";
+  path: string;
+  session_id: string;
+  error: { status: string; message?: string; [key: string]: unknown };
+}
+
+/** The session ended (one editor left, or an outside write): back to plain mode on `version`. */
+export interface LiveEndFrame {
+  op: "live_end";
+  path: string;
+  session_id: string;
+  reason: "alone" | "outside_write";
+  version: number;
+  content_hash: string | null;
+}
+
+export type LiveFrame = LiveStartFrame | LiveUpdateFrame | LiveSavedFrame | LiveSaveFailedFrame | LiveEndFrame;
