@@ -111,6 +111,11 @@ pub enum Command {
     /// Mark conflicts as resolved: the local file (merged by you) is now
     /// based on the server's copy that `pull` saved, so `push` can send it.
     Resolve(ResolveArgs),
+    /// Serve the commands as MCP tools over stdio (JSON-RPC, one message per
+    /// line), for hosts that give the model no shell (Claude Desktop,
+    /// Claude Code, Cursor). Uses FOLLIA_URL, FOLLIA_TOKEN and FOLLIA_NS
+    /// (or --ns); keeps its session in memory, not in FOLLIA_SESSION.
+    Mcp,
 }
 
 #[derive(Debug, Subcommand)]
@@ -650,6 +655,13 @@ mod tests {
         assert_eq!(args.working_copy.dir, Some(PathBuf::from("x")));
         assert!(Cli::try_parse_from(["follia", "resolve"]).is_err());
         assert!(Cli::try_parse_from(["follia", "pull"]).is_ok());
+    }
+
+    #[test]
+    fn mcp_takes_the_namespace_flag() {
+        let parsed = Cli::try_parse_from(["follia", "mcp", "--ns", "demo"]).unwrap();
+        assert!(matches!(parsed.command, Command::Mcp));
+        assert_eq!(parsed.namespace.as_deref(), Some("demo"));
     }
 
     #[test]

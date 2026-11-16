@@ -188,3 +188,41 @@ echo $?                               # 0, or 3 with a diff if someone changed t
 ```
 
 On exit 3, run `follia read` again, look at the diff on stdout, and redo the edit. `scripts/cli-e2e.sh` runs the main scenarios (create and edit, a stale edit, multi-line edits, match counts, permissions, a stale read set, a listed folder, idempotent retries, snapshot, conditional and delta reads, log, blame and revert, tokens and schemas, `edit --rebase` and leases, `watch`, clone/push/pull/resolve, and an epoch bump) against `pnpm dev`.
+
+## MCP server
+
+`follia mcp` serves the CLI's commands as MCP tools over stdio, for hosts that launch local processes but give the model no shell (Claude Desktop, Claude Code, Cursor). It is a subcommand of the same binary, so `cargo install --path crates/follia-cli` installs it. It reads `FOLLIA_URL`, `FOLLIA_TOKEN` and `FOLLIA_NS` (or `--ns`) like the CLI; give it its own token (an agent token per host is best: every commit is attributed to it).
+
+Register it with Claude Code (`-s user` for every project, `-s project` to share it through `.mcp.json`, without the token):
+
+```sh
+claude mcp add follia -e FOLLIA_URL=ws://localhost:8787 -e FOLLIA_TOKEN=<token> -e FOLLIA_NS=demo \
+  -- "$(command -v follia)" mcp
+claude mcp list                       # follia: ... ✔ Connected
+```
+
+Claude Desktop: add it to `claude_desktop_config.json` (Settings → Developer → Edit Config) and restart the app. Use the absolute path of the binary; Desktop does not use your shell's `PATH`.
+
+```json
+{
+  "mcpServers": {
+    "follia": {
+      "command": "/Users/me/.cargo/bin/follia",
+      "args": ["mcp", "--ns", "demo"],
+      "env": { "FOLLIA_URL": "ws://localhost:8787", "FOLLIA_TOKEN": "<token>" }
+    }
+  }
+}
+```
+
+Tools: `read` (paths; `since_version` for a diff, `at_seq` for history), `list`, `write` (`create: true` for a new file), `edit` (`old`/`new`, `rebase`), `regex_replace`, `patch` (JSON Patch), `commit` (several ops, all or nothing), `mv`, `rm`, `log`, `blame`, `revert`, `lease`, `release`, `leases`. `read`, `list`, `log`, `blame` and `leases` are marked read-only; `rm` and `revert` destructive.
+
+How it behaves:
+
+- **Same rules as a CLI session.** The server keeps one session in memory for its whole life (versions seen, read set, folders listed). A change is always based on the version the model last read through it, so a file must be read before it is changed; there is no `expect` argument. The read set goes with the next commit; a commit or a conflict clears it; a file whose edit was rebased or merged into a live session must be read again. The session is not written to disk (`FOLLIA_SESSION` is ignored): a restarted server starts with nothing seen. Claude Desktop runs one server for all its chats, so a file read in one chat counts as read in the next; every change is still checked against what other writers did since.
+- **Results.** Successes give a short text (path, version, seq) and the server's JSON as `structuredContent`; `read` gives each file's content between marker lines. Failures are tool results with `isError: true`: a conflict carries the diff, who changed the file and their kind (human or agent), and tells the model to read again and adapt, or ask the user, never to repeat the change. `invalid` (schema errors included), `match_count`, `too_large`, `not_found` and `forbidden` carry the server's message; a lost connection says the change may or may not have landed.
+- **Notifications.** Over its connection the server follows the namespace's change stream. At the next tool call, the result starts with one line for files the model read that others changed since: `Changed since you read: talks/x.md (v12 by alice-ui). Read them again before changing them.`
+- **Connection.** One WebSocket for the session, opened on first use and reopened when it drops; a request whose connection dropped is sent once more (commits with the same idempotency key, so never twice). After a restore (`epoch_changed`) the session forgets every version and the model is told to read again. Leases are bound to the connection: they also end when the server stops.
+- stdout carries only protocol messages; connection events go to stderr. Neither ever shows the token or file contents.
+
+`node scripts/mcp-e2e.mjs` runs `follia mcp` as a host would against `pnpm dev`: UC1.1, UC1.3 against a human's `follia edit` (conflict with the diff, then re-read and retry), a write without a read, multi-file commits, `log` and `blame`, and `forbidden` for read-only and scoped tokens.

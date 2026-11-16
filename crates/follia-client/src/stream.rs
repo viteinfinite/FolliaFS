@@ -116,4 +116,10 @@ impl Subscription {
     pub async fn next(&mut self) -> Option<Result<StreamEvent, ClientError>> {
         self.events.recv().await
     }
+
+    /// The next event already received, without waiting: None when there
+    /// is none yet, or once the connection is gone.
+    pub fn try_next(&mut self) -> Option<Result<StreamEvent, ClientError>> {
+        self.events.try_recv().ok()
+    }
 }

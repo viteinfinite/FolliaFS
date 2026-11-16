@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exit::CliError;
 
-/// Shown when a write has no base version.
+/// Shown on stderr by the CLI when a write has no base version.
 const READ_FIRST_HINT: &str = "read the file first (or use --create / --expect)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -189,7 +189,7 @@ impl SessionState {
             Some(expect) => Ok(*expect),
             None => Err(CliError::rejected(
                 follia_core::FolliaError::invalid(format!(
-                    "no known version of {key} in this session; {READ_FIRST_HINT}"
+                    "no known version of {key} in this session; read the file first"
                 )),
                 Some(format!("{key}: {READ_FIRST_HINT}")),
             )),

@@ -2,7 +2,7 @@
 //! its request locally (so a write with no known base version fails before
 //! any connection), talks to the server, then records what it saw.
 
-mod blame;
+pub(crate) mod blame;
 pub(crate) mod commit;
 mod lease;
 mod list;
@@ -64,6 +64,7 @@ async fn execute(command: Command, config: &Config, session: &mut Session) -> Re
         Command::Rm(args) => write::rm(args, &session.state)?,
         Command::Commit(args) => commit::from_stdin(args, &session.state)?,
         Command::Watch(_) => unreachable!("handled by `run` without a session"),
+        Command::Mcp => unreachable!("handled by main::run"),
         Command::Clone(_)
         | Command::Push(_)
         | Command::Pull(_)

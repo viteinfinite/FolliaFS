@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod exit;
 mod input;
+mod mcp;
 mod session;
 mod working_copy;
 
@@ -27,6 +28,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::Mcp) {
+        return serve_mcp(&cli);
+    }
     match run(cli) {
         Ok(()) => ExitCode::from(EXIT_OK),
         Err(error) => {
@@ -61,6 +65,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
             )))),
         }
     })
+}
+
+/// `follia mcp`: stdout carries protocol messages only, so a startup error
+/// (no token, no namespace) goes to stderr, where hosts log it.
+fn serve_mcp(cli: &Cli) -> ExitCode {
+    let outcome =
+        Config::from_cli(cli).and_then(|config| new_runtime()?.block_on(mcp::serve(config)));
+    match outcome {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(error) => {
+            eprintln!("{}", error.hint());
+            ExitCode::from(error.exit_code())
+        }
+    }
 }
 
 fn new_runtime() -> Result<tokio::runtime::Runtime, CliError> {

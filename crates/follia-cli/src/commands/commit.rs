@@ -79,19 +79,34 @@ pub fn record_outcome(
     outcome: Result<CommitResult, CliError>,
     read_set_attached: bool,
 ) -> Result<(), CliError> {
-    let result = match outcome {
-        Ok(result) => result,
-        Err(error) => {
-            if error.server_status() == Some(&ErrorStatus::Conflict) {
-                session.state.record_conflict();
-                session.save()?;
-            }
-            return Err(error);
+    let is_conflict = matches!(
+        &outcome,
+        Err(error) if error.server_status() == Some(&ErrorStatus::Conflict)
+    );
+    let outcome = apply_outcome(&mut session.state, outcome, read_set_attached);
+    if outcome.is_ok() || is_conflict {
+        session.save()?;
+    }
+    print_json(&outcome?)
+}
+
+/// The session rules for a commit's outcome, without saving or printing
+/// (shared with `follia mcp`): a success records the new versions and
+/// clears the read set when it was attached; a conflict clears the read
+/// set; any other error leaves the state as it was.
+pub fn apply_outcome(
+    state: &mut SessionState,
+    outcome: Result<CommitResult, CliError>,
+    read_set_attached: bool,
+) -> Result<CommitResult, CliError> {
+    match &outcome {
+        Ok(result) => state.record_commit(result, read_set_attached),
+        Err(error) if error.server_status() == Some(&ErrorStatus::Conflict) => {
+            state.record_conflict()
         }
-    };
-    session.state.record_commit(&result, read_set_attached);
-    session.save()?;
-    print_json(&result)
+        Err(_) => {}
+    }
+    outcome
 }
 
 /// A request that creates a commit: a `commit`, or a `revert` (which the

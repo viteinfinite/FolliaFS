@@ -30,7 +30,7 @@ pub async fn run(config: &Config, session: &mut Session, args: BlameArgs) -> Res
 }
 
 /// One `seq author | line` row per line, with the columns aligned.
-fn as_text(result: &BlameResult) -> String {
+pub(crate) fn as_text(result: &BlameResult) -> String {
     let seq_width = result
         .lines
         .iter()

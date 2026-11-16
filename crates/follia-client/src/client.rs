@@ -153,6 +153,12 @@ impl Client {
         self.hello.epoch
     }
 
+    /// True once the connection is gone: every request would fail, so a
+    /// long-lived caller connects again.
+    pub fn is_closed(&self) -> bool {
+        self.waiters.lock().unwrap().closed.is_some()
+    }
+
     /// `read { paths, at_seq? }`: content and version of each path, or a
     /// snapshot, or per-path conditional and delta reads.
     pub async fn read(&self, request: &ReadRequest) -> Result<ReadResult, ClientError> {
