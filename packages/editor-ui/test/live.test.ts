@@ -140,6 +140,63 @@ describe("LiveDoc", () => {
     expect(server.getText(TEXT_NAME).toString()).toBe("theirs\none\nmine\n");
   });
 
+  it("takes a server-made update (an agent's write) while the user has unsent typing, keeping the typing and the cursor", () => {
+    const seed = "Caffè ☕ e 🎻: variazioni.\n";
+    const state = seeded(seed);
+    const doc = new LiveDoc({ session_id: "s1", base_version: 2, state });
+    // The user types at the end; the update is not sent yet. The cursor is after it.
+    doc.setLocalText(`${seed}Corelli`);
+    const cursor = doc.text().length;
+
+    // The server turns the saved text into the agent's text with one minimal
+    // replacement, as crates/follia-ydoc `diff_update` does.
+    const server = new Y.Doc();
+    Y.applyUpdate(server, state);
+    const agentText = seed.replace("variazioni", "variations 🎻");
+    const before = Y.encodeStateVector(server);
+    const change = textDiff(seed, agentText);
+    if (change === null) throw new Error("no change");
+    server.transact(() => {
+      server.getText(TEXT_NAME).delete(change.index, change.remove);
+      server.getText(TEXT_NAME).insert(change.index, change.insert);
+    });
+    const update = Y.encodeStateAsUpdate(server, before);
+
+    const delta = doc.applyRemote(update);
+    expect(doc.text()).toBe(`${agentText}Corelli`);
+    // The cursor moves by what changed before it, and stays after the typing.
+    expect(mapThroughDelta(cursor, delta)).toBe(doc.text().length);
+    // A cursor before the change does not move.
+    expect(mapThroughDelta(3, delta)).toBe(3);
+    // The server has the agent's text, not the unsent typing...
+    expect(doc.confirmedText()).toBe(agentText);
+    expect(doc.hasUnconfirmed()).toBe(true);
+    // ...which is still sent, and merges on the server after the agent's update.
+    const outgoing = doc.takeOutgoing();
+    if (outgoing === null) throw new Error("the typing was dropped");
+    Y.applyUpdate(server, outgoing);
+    expect(server.getText(TEXT_NAME).toString()).toBe(`${agentText}Corelli`);
+    doc.acknowledged();
+    expect(doc.confirmedText()).toBe(`${agentText}Corelli`);
+  });
+
+  it("maps a selection inside text an outside write replaced to where the replacement starts", () => {
+    const state = seeded("one two three");
+    const doc = new LiveDoc({ session_id: "s1", base_version: 1, state });
+    const server = new Y.Doc();
+    Y.applyUpdate(server, state);
+    const before = Y.encodeStateVector(server);
+    server.transact(() => {
+      server.getText(TEXT_NAME).delete(4, 3);
+      server.getText(TEXT_NAME).insert(4, "2");
+    });
+    const delta = doc.applyRemote(Y.encodeStateAsUpdate(server, before));
+    expect(doc.text()).toBe("one 2 three");
+    // A selection of "two" collapses to its start; the end of the text follows the shrink.
+    expect([mapThroughDelta(4, delta), mapThroughDelta(7, delta)]).toEqual([4, 4]);
+    expect(mapThroughDelta(13, delta)).toBe(11);
+  });
+
   it("encodes states for frames and reads their text", () => {
     const state = seeded("Caffè ☕ e 🎻\n");
     expect(fromBase64(toBase64(state))).toEqual(state);

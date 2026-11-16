@@ -8,6 +8,11 @@
 // error, or check the history budget (src/history/budget.ts), write the
 // plan and store the result under the key. No `await`
 // and no Promise anywhere on this path, so no other request can interleave.
+//
+// A commit touching a file with a live co-editing session carries hooks
+// (src/live/outside-writes.ts) that run inside the same transaction: before
+// evaluation, an agent's `edit` may merge into the session; after the plan
+// is written, the session gets the new text as a Yjs update, or ends.
 
 import { commitPayloadHash, evaluateCommit } from "../core";
 import { checkHistoryBudget } from "../history/budget";
@@ -48,8 +53,26 @@ export interface CommitResult {
    * those files as not seen by the model.
    */
   rebased?: Rebased[];
+  /**
+   * Present when edits were merged into a live co-editing session over the
+   * humans' saves since the version their author expected (spec "Live
+   * co-editing" point 6). Same shape and consequence as `rebased`: the
+   * author has not seen those files' new content.
+   */
+  live_merged?: Rebased[];
   /** Present on a retry: this is the stored result of the original commit. */
   replayed?: true;
+}
+
+/**
+ * What live co-editing does inside the transaction of a commit that
+ * touches files with a live session (src/live/outside-writes.ts).
+ */
+export interface LiveCommitHooks {
+  /** Before evaluation: returns the input to evaluate (an `edit` may merge into a session). */
+  prepare(input: UncheckedCommitInput): UncheckedCommitInput;
+  /** After the plan is written, before the result is stored: updates or ends the sessions. */
+  apply(input: UncheckedCommitInput, result: CommitResult): void;
 }
 
 export function commit(
@@ -57,6 +80,7 @@ export function commit(
   store: NamespaceStore,
   caller: AuthenticatedCaller,
   args: Record<string, unknown>,
+  live?: LiveCommitHooks,
 ): CommitResult {
   requireWriteAccess(caller);
   const input = parseCommitArgs(args);
@@ -70,6 +94,7 @@ export function commit(
     payloadHash: payloadHash.ok,
     revertsSeq: null,
     build: () => input,
+    live,
   });
 }
 
@@ -101,6 +126,8 @@ export interface CommitJob {
   build: () => UncheckedCommitInput;
   /** Set for the save of a live co-editing session (src/live/sessions.ts). */
   liveSave?: LiveSave;
+  /** Set when the commit touches files with a live session. */
+  live?: LiveCommitHooks;
 }
 
 /** What a session save records on its commit row. */
@@ -141,7 +168,8 @@ export function runCommit(
       return { ...original, replayed: true };
     }
 
-    const input = job.build();
+    const built = job.build();
+    const input = job.live === undefined ? built : job.live.prepare(built);
     const state = loadCommitState(store, input);
     const evaluated = evaluateCommit(input, state, coreCaller);
     if ("err" in evaluated) {
@@ -151,6 +179,7 @@ export function runCommit(
     }
     checkHistoryBudget(storage.sql, evaluated.ok);
     const result = applyPlan(store, caller, job, input.message, state, evaluated.ok);
+    job.live?.apply(input, result);
     if (scope !== null) {
       storeCommit(storage.sql, scope, job.payloadHash, result, now);
     }

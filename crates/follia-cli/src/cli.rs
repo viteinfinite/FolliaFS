@@ -53,7 +53,10 @@ pub enum Command {
     List(ListArgs),
     /// Write a whole file from stdin, byte for byte.
     Write(WriteArgs),
-    /// Replace one exact occurrence of `old` with `new`.
+    /// Replace one exact occurrence of `old` with `new`. While people
+    /// co-edit the file live, the edit merges into their text when `old`
+    /// matches once; the result lists it under "live_merged" and the file
+    /// becomes unseen: read it before the next write.
     Edit(EditArgs),
     /// Regex replace in a file.
     Regex(RegexArgs),

@@ -1,215 +1,31 @@
 // Live co-editing (CP14): handoff to a server-seeded session on the second
 // editor, updates stored on receipt and relayed, the save alarm with
 // compaction and attribution, teardown, stale session ids, restart
-// recovery, epoch changes, files with a schema, outside writes, and who
-// may edit.
-//
-// The "browsers" here are real `yjs` documents, as in the editing UI, so
-// every update the server merges was made by the npm package.
-//
-// Ordering is checked as in subscribe.test.ts: frames on one socket arrive
-// in the order they were sent, so once a later request on a socket has
-// been answered (`barrier`), every earlier frame to it has arrived.
+// recovery, epoch changes, files with a schema, and who may edit. Outside
+// writes (CP15) are in live-outside.test.ts. Helpers: live-helpers.ts.
 
-import { evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 
-import type { LogResult } from "../src/ops/log";
 import type { LiveOpenResult } from "../src/live/ops";
+import { ADMIN_TOKEN, AGENT_TOKEN, BASE_URL, connect, HUMAN_TOKEN, issueToken, put, READER_TOKEN, stubFor } from "./helpers";
 import {
-  ADMIN_TOKEN,
-  AGENT_TOKEN,
-  asFileConflict,
-  BASE_URL,
-  type Client,
-  connect,
-  HUMAN_TOKEN,
-  issueToken,
-  put,
-  READER_TOKEN,
-  stubFor,
-} from "./helpers";
-
-type Frame = Record<string, unknown> & { op?: string };
-
-const PATH = "talks/2026-12-my-talk.md";
-const ABSTRACT = "# La Follia\n\nCaffè ☕ e 🎻: variazioni.\n";
-
-/** Records every frame the socket receives from now on, in order. */
-function record(client: Client): Frame[] {
-  const frames: Frame[] = [];
-  client.socket.addEventListener("message", (event) => frames.push(JSON.parse(String(event.data))));
-  return frames;
-}
-
-function framesOf(frames: Frame[], op: string): Frame[] {
-  return frames.filter((frame) => frame.op === op);
-}
-
-/** Waits until every frame sent to `client` before this call has arrived. */
-async function barrier(client: Client): Promise<void> {
-  await client.ok("list", { prefix: "" });
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(binary);
-}
-
-function fromBase64(text: string): Uint8Array {
-  return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
-}
-
-/** A browser editing one file: a socket and, while live, a Yjs document like the UI's. */
-class Peer {
-  doc = new Y.Doc();
-  sessionId: string | null = null;
-  readonly frames: Frame[];
-  private relayed = 0;
-
-  private constructor(
-    readonly client: Client,
-    readonly path: string,
-  ) {
-    this.frames = record(client);
-  }
-
-  /** Connects with `token` and opens `path` for editing. */
-  static async open(namespace: string, token: string, path = PATH): Promise<{ peer: Peer; reply: LiveOpenResult }> {
-    const peer = new Peer(await connect(namespace, token), path);
-    const reply = await peer.reopen();
-    return { peer, reply };
-  }
-
-  async reopen(): Promise<LiveOpenResult> {
-    const reply = (await this.client.ok("live_open", { path: this.path })) as LiveOpenResult;
-    if (reply.session !== null) {
-      this.join(reply.session.session_id, reply.session.state);
-    }
-    return reply;
-  }
-
-  /** Joins a session from its document, as the UI does on `live_start` or a live reply. */
-  join(sessionId: string, state: string): void {
-    this.doc = new Y.Doc();
-    Y.applyUpdate(this.doc, fromBase64(state));
-    this.sessionId = sessionId;
-    this.relayed = this.frames.length;
-  }
-
-  /** Joins the session announced by the last `live_start` frame. */
-  joinAnnounced(): void {
-    const start = framesOf(this.frames, "live_start").at(-1);
-    if (start === undefined) {
-      throw new Error("no live_start frame");
-    }
-    this.join(String(start.session_id), String(start.state));
-  }
-
-  text(): string {
-    return this.doc.getText("content").toString();
-  }
-
-  /** Replaces `remove` UTF-16 units at `index` with `insert`, and sends the update. */
-  edit(index: number, remove: number, insert: string) {
-    const before = Y.encodeStateVector(this.doc);
-    const content = this.doc.getText("content");
-    this.doc.transact(() => {
-      if (remove > 0) {
-        content.delete(index, remove);
-      }
-      if (insert !== "") {
-        content.insert(index, insert);
-      }
-    });
-    return this.send(Y.encodeStateAsUpdate(this.doc, before));
-  }
-
-  send(update: Uint8Array, sessionId = this.sessionId) {
-    return this.client.send("live_update", { path: this.path, session_id: sessionId, update: toBase64(update) });
-  }
-
-  /** Applies the other editors' updates received since the last call. */
-  async applyRelayed(): Promise<void> {
-    await barrier(this.client);
-    for (const frame of this.frames.slice(this.relayed)) {
-      if (frame.op === "live_update" && frame.session_id === this.sessionId) {
-        Y.applyUpdate(this.doc, fromBase64(String(frame.update)));
-      }
-    }
-    this.relayed = this.frames.length;
-  }
-
-  close(): void {
-    this.client.close();
-  }
-}
-
-/** Creates the talk (or other files) as the admin. */
-async function seedTalk(namespace: string, files: Record<string, string> = { [PATH]: ABSTRACT }): Promise<void> {
-  await put(namespace, files);
-}
-
-function setSaveInterval(namespace: string, ms: number): Promise<void> {
-  return runInDurableObject(stubFor(namespace), (_instance, state) => {
-    state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('live_save_interval_ms', ?)", String(ms));
-  });
-}
-
-interface LiveRows {
-  sessions: { path: string; session_id: string; base_version: number; dirty_since: number | null; contributors: string }[];
-  updates: number;
-  editors: number;
-}
-
-function liveRows(namespace: string): Promise<LiveRows> {
-  return runInDurableObject(stubFor(namespace), (_instance, state) => {
-    const sql = state.storage.sql;
-    return {
-      sessions: sql
-        .exec<LiveRows["sessions"][number]>(
-          "SELECT path, session_id, base_version, dirty_since, contributors FROM ydoc_sessions ORDER BY path",
-        )
-        .toArray(),
-      updates: sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM ydoc_updates").one().count,
-      editors: sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM live_editors").one().count,
-    };
-  });
-}
-
-function alarmOf(namespace: string): Promise<number | null> {
-  return runInDurableObject(stubFor(namespace), (_instance, state) => state.storage.getAlarm());
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function fileOf(client: Client, path = PATH): Promise<{ version: number; content: string }> {
-  const [file] = (await client.read(path)).files;
-  if (!("content" in file)) {
-    throw new Error(`${path} is not live`);
-  }
-  return { version: file.version, content: file.content };
-}
-
-async function logOf(client: Client, path = PATH): Promise<LogResult> {
-  return (await client.ok("log", { path })) as LogResult;
-}
-
-/** Two editors in a session on the talk: `first` opened it alone, `second` started the session. */
-async function twoEditors(namespace: string, firstToken = HUMAN_TOKEN, secondToken = ADMIN_TOKEN) {
-  await seedTalk(namespace);
-  const { peer: first } = await Peer.open(namespace, firstToken);
-  const { peer: second, reply } = await Peer.open(namespace, secondToken);
-  await barrier(first.client);
-  first.joinAnnounced();
-  return { first, second, reply };
-}
+  ABSTRACT,
+  alarmOf,
+  barrier,
+  fileOf,
+  framesOf,
+  liveRows,
+  logOf,
+  PATH,
+  Peer,
+  seedTalk,
+  setSaveInterval,
+  sleep,
+  toBase64,
+  twoEditors,
+} from "./live-helpers";
 
 describe("handoff", () => {
   it("keeps one editor in plain mode, then seeds a session on the second editor and tells the first", async () => {
@@ -608,132 +424,6 @@ describe("files with a schema", () => {
     expect(framesOf(first.frames, "live_start")).toEqual([]);
     expect(await liveRows(namespace)).toEqual({ sessions: [], updates: 0, editors: 0 });
     for (const peer of [first, second, rules]) peer.close();
-  });
-});
-
-describe("outside writes", () => {
-  it("save the session first, so a write based on the old version conflicts; then a new session starts", async () => {
-    const namespace = "live-18";
-    const { first, second } = await twoEditors(namespace);
-    await first.edit(0, 0, "Corelli: ");
-    await barrier(first.client);
-    const seen = first.frames.length;
-    const agent = await connect(namespace, AGENT_TOKEN);
-    const error = await agent.fails("commit", {
-      ops: [{ op: "write", path: PATH, content: "the agent's abstract\n", expect: 1 }],
-    });
-    const conflict = asFileConflict(error);
-    expect(conflict.current_version).toBe(2);
-    expect(conflict.diff).toContain("+Corelli: # La Follia");
-    expect(conflict.commits).toMatchObject([{ author: "test-human", kind: "human" }]);
-
-    await barrier(first.client);
-    const live = first.frames.slice(seen).filter((frame) => frame.op?.startsWith("live_"));
-    expect(live.map((frame) => frame.op)).toEqual(["live_saved", "live_end", "live_start"]);
-    expect(live[0]).toMatchObject({ version: 2, author: "test-human" });
-    expect(live[1]).toMatchObject({ reason: "outside_write", version: 2, session_id: first.sessionId });
-    expect(live[2]).toMatchObject({ base_version: 2 });
-    first.joinAnnounced();
-    expect(first.text()).toBe(`Corelli: ${ABSTRACT}`);
-    agent.close();
-    first.close();
-    second.close();
-  });
-
-  it("land on the saved version and reach the editors as a new session, in order", async () => {
-    const namespace = "live-19";
-    const { first, second } = await twoEditors(namespace);
-    await first.client.ok("subscribe", { prefix: "" });
-    await first.edit(0, 0, "Corelli: ");
-    const seen = first.frames.length;
-    const agent = await connect(namespace, AGENT_TOKEN);
-    await agent.fails("commit", { ops: [{ op: "write", path: PATH, content: "x\n", expect: 1 }] });
-    // The agent re-reads (it now sees the session's text) and writes on top.
-    await barrier(first.client);
-    first.joinAnnounced();
-    const latest = await fileOf(agent);
-    const result = await agent.commit({
-      ops: [{ op: "edit", path: PATH, old: "variazioni", new: "variations", expect: latest.version }],
-    });
-    expect(result.files[0].version).toBe(3);
-
-    await barrier(first.client);
-    const ops = first.frames
-      .slice(seen)
-      .filter((frame) => frame.op?.startsWith("live_") || frame.op === "change")
-      .map((frame) => (frame.op === "change" ? `change ${String(frame.seq)}` : String(frame.op)));
-    // The session's save, its end, a new session; then the agent's write ends that one and starts the next.
-    expect(ops).toEqual([
-      "change 2",
-      "live_saved",
-      "live_end",
-      "live_start",
-      "live_end",
-      `change ${result.seq}`,
-      "live_start",
-    ]);
-    first.joinAnnounced();
-    expect(first.text()).toBe(`Corelli: ${ABSTRACT}`.replace("variazioni", "variations"));
-    agent.close();
-    first.close();
-    second.close();
-  });
-
-  it("delete and move end the session; nothing starts on a path that no longer exists", async () => {
-    const namespace = "live-20";
-    const { first, second } = await twoEditors(namespace);
-    await second.edit(0, 0, "Corelli: ");
-    const agent = await connect(namespace, AGENT_TOKEN);
-    await agent.fails("commit", { ops: [{ op: "delete", path: PATH, expect: 1 }] });
-    const saved = await fileOf(agent);
-    expect(saved.content).toBe(`Corelli: ${ABSTRACT}`);
-    await agent.commit({ ops: [{ op: "move", from: PATH, to: "talks/moved.md", expect_from: saved.version, expect_to: "absent" }] });
-    await barrier(first.client);
-    expect(framesOf(first.frames, "live_end").at(-1)).toMatchObject({ reason: "outside_write" });
-    expect((await liveRows(namespace)).sessions).toEqual([]);
-    expect(await fileOf(agent, "talks/moved.md")).toMatchObject({ content: `Corelli: ${ABSTRACT}` });
-    agent.close();
-    first.close();
-    second.close();
-  });
-
-  it("include a revert of the session's save, which conflicts with newer typing until it is saved", async () => {
-    const namespace = "live-21";
-    const { first, second } = await twoEditors(namespace);
-    await setSaveInterval(namespace, 1);
-    await first.edit(0, 0, "Corelli: ");
-    await sleep(5);
-    await runDurableObjectAlarm(stubFor(namespace));
-    const [save] = (await logOf(first.client)).commits;
-    await second.applyRelayed();
-    await second.edit(0, 0, "Vivaldi, ");
-
-    const agent = await connect(namespace, AGENT_TOKEN);
-    // The newer typing is saved first, so reverting the older save conflicts.
-    const error = await agent.fails("revert", { seq: save.seq, idempotency_key: crypto.randomUUID() });
-    expect(asFileConflict(error).current_version).toBe(3);
-    expect((await fileOf(agent)).content).toBe(`Vivaldi, Corelli: ${ABSTRACT}`);
-    agent.close();
-    first.close();
-    second.close();
-  });
-
-  it("refused before they run end nothing: read-only tokens, retries and other files", async () => {
-    const namespace = "live-22";
-    const { first, second } = await twoEditors(namespace);
-    await put(namespace, { "talks/other.md": "other\n" });
-    await first.edit(0, 0, "Corelli: ");
-    const reader = await connect(namespace, READER_TOKEN);
-    await reader.fails("commit", { ops: [{ op: "write", path: PATH, content: "x", expect: 1 }] });
-    const agent = await connect(namespace, AGENT_TOKEN);
-    await agent.commit({ ops: [{ op: "write", path: "talks/other.md", content: "changed\n", expect: 1 }] });
-    const rows = await liveRows(namespace);
-    expect(rows.sessions).toMatchObject([{ session_id: first.sessionId, base_version: 1 }]);
-    expect(rows.updates).toBe(1);
-    reader.close();
-    agent.close();
-    first.close();
-    second.close();
   });
 });
 

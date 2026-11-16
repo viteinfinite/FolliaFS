@@ -31,6 +31,10 @@
 // After a restart (sockets gone), sessions left with fewer than two
 // editors are saved and ended; after hibernation they simply go on.
 //
+// Live pages (src/site/live.ts): public, read-only sockets opened by site
+// pages, tagged apart from the API sockets; they watch a few paths and are
+// told (coalesced, no content) when a commit changes one of them.
+//
 // The alarm (src/alarm.ts) is shared by idempotency expiry, lease expiry,
 // history pruning (src/history/) and live session saves, and is armed only
 // when one of them has work.
@@ -70,6 +74,7 @@ import { handleFrame, type MessageContext } from "./messages";
 import type { Outgoing } from "./outbox";
 import { ALL_PATHS, type AuthenticatedCaller, isObject } from "./protocol";
 import { hasSchema, migrate } from "./schema";
+import { newSiteLiveAttachment, SITE_LIVE_ROUTE, SITE_LIVE_TAG, SiteLiveHub } from "./site/live";
 import { assetSeqs, type AssetSeqs, currentSiteFile, type CurrentSiteFile, snapshotFile, type SnapshotFile } from "./site/queries";
 import { NamespaceStore } from "./storage";
 import { publishCommit } from "./subscriptions/publish";
@@ -120,6 +125,8 @@ export class NamespaceDO extends DurableObject<Env> {
   private readonly subscriptions: SubscriptionRegistry;
   /** The merged documents of live sessions, rebuilt from SQLite on first use. */
   private readonly docs: LiveDocs;
+  /** The sockets of live site pages. */
+  private readonly siteLive: SiteLiveHub;
   /** True once this instance has compared its epoch with the control plane's. */
   private epochChecked = false;
   /** True once the namespace has been created: its database has a schema. */
@@ -130,6 +137,7 @@ export class NamespaceDO extends DurableObject<Env> {
     this.store = new NamespaceStore(ctx.storage.sql, new ContentCache());
     this.subscriptions = new SubscriptionRegistry(ctx.storage.sql);
     this.docs = new LiveDocs(ctx.storage.sql);
+    this.siteLive = new SiteLiveHub(ctx, this.store);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     ctx.blockConcurrencyWhile(async () => {
       // Reading sqlite_master writes nothing: an object that was never
@@ -294,6 +302,9 @@ export class NamespaceDO extends DurableObject<Env> {
       return errorResponse(404, "not_found", `namespace ${namespace} does not exist; an admin creates it first`);
     }
     await this.ensureEpoch(namespace);
+    if (new URL(request.url).pathname === SITE_LIVE_ROUTE) {
+      return this.openSiteLive();
+    }
     const caller = this.callerOf(request.headers);
     if (caller === undefined) {
       return unauthorized();
@@ -313,9 +324,24 @@ export class NamespaceDO extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client, headers });
   }
 
+  /** A live site page's socket: public, read-only, no connection row (src/site/live.ts). */
+  private openSiteLive(): Response {
+    if (!this.siteLive.hasRoom()) {
+      return new Response("Too many live pages are open\n", { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, [SITE_LIVE_TAG]);
+    server.serializeAttachment(newSiteLiveAttachment());
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     // Closed by an epoch change or a revocation while this message was queued.
     if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (this.siteLive.isSiteLive(ws)) {
+      this.siteLive.onMessage(ws, message);
       return;
     }
     const attachment = attachmentOf(ws);
@@ -392,8 +418,9 @@ export class NamespaceDO extends DurableObject<Env> {
     }
   }
 
-  /** Sends the change frame of commit `seq` to every subscribed socket. */
+  /** Sends the change frame of commit `seq` to every subscribed socket, and tells live pages. */
   private publish(seq: number): void {
+    this.siteLive.onCommit(seq);
     const outcome = publishCommit(this.store, this.subscriptions, this.ctx.getWebSockets(), seq, Date.now());
     for (const ws of outcome.expired) {
       this.refuse(ws, "this token has expired");

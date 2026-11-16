@@ -13,6 +13,7 @@ import {
   content_hash,
   core_version,
   decode_blob,
+  edit_match_count,
   encode_blob,
   evaluate_commit,
   globs_cover_prefix,
@@ -190,6 +191,15 @@ export function revertPayloadHash(payload: RevertPayload): CoreResult<string> {
  */
 export function blameLines(versions: BlameVersion[]): CoreResult<BlameLine[]> {
   return parseResult(callCore(() => blame_lines(JSON.stringify(versions))));
+}
+
+/**
+ * How many times an `edit` anchor matches in `content`, counted exactly as
+ * the `edit` operation counts (crates/follia-core/src/edit.rs): overlapping
+ * matches are ambiguous, an empty anchor is 0.
+ */
+export function editMatchCount(content: string, old: string): number {
+  return callCore(() => edit_match_count(content, old));
 }
 
 /**

@@ -119,6 +119,12 @@ export interface CommitResult {
   reverts_seq?: number;
   /** Edits that were rebased: whoever made them has not seen those files' new content. */
   rebased?: Rebased[];
+  /**
+   * Edits merged into a live co-editing session over the humans' saves
+   * since the version expected: as for `rebased`, whoever made them has not
+   * seen those files' new content.
+   */
+  live_merged?: Rebased[];
   /** Present when this is the stored result of an earlier attempt with the same key. */
   replayed?: true;
 }
@@ -273,7 +279,7 @@ export interface LiveStartFrame extends LiveSession {
   path: string;
 }
 
-/** Another editor's update, as the server received it. */
+/** Another editor's update, as the server received it, or an outside write's, made by the server. */
 export interface LiveUpdateFrame {
   op: "live_update";
   path: string;
@@ -281,7 +287,11 @@ export interface LiveUpdateFrame {
   update: string;
 }
 
-/** The session's text was saved as a new file version. */
+/**
+ * The session's text was saved as a new file version, or an outside write
+ * (whose update came just before, as a `live_update`) became its new saved
+ * version; `author` is then that writer.
+ */
 export interface LiveSavedFrame {
   op: "live_saved";
   path: string;
@@ -301,12 +311,16 @@ export interface LiveSaveFailedFrame {
   error: { status: string; message?: string; [key: string]: unknown };
 }
 
-/** The session ended (one editor left, or an outside write): back to plain mode on `version`. */
+/**
+ * The session ended: back to plain mode on `version` (its last save). For
+ * "deleted", "moved" and "reverted", the commit that did it is announced
+ * right after this frame.
+ */
 export interface LiveEndFrame {
   op: "live_end";
   path: string;
   session_id: string;
-  reason: "alone" | "outside_write";
+  reason: "alone" | "deleted" | "moved" | "reverted" | "outside_write";
   version: number;
   content_hash: string | null;
 }

@@ -21,9 +21,10 @@
 //! - A commit carries the read set as `reads` and `folders` (membership),
 //!   minus the paths it writes. On success, `seen` takes the new versions
 //!   (deleted paths become `absent`) and the read set is cleared. A file
-//!   the server rebased an edit of (`edit --rebase`, contract point 7) is
-//!   removed from `seen` instead: the model never saw its new content, so
-//!   the next write of it needs a read first. On a
+//!   the server rebased an edit of (`edit --rebase`, contract point 7), or
+//!   merged an edit of into a live co-editing session over the humans'
+//!   typing (`live_merged`), is removed from `seen` instead: the model
+//!   never saw its new content, so the next write of it needs a read first. On a
 //!   conflict the read set is cleared too (something in it is stale; the
 //!   agent reads what it needs again) and `seen` is kept. On any other
 //!   error the file is left as it was.
@@ -149,8 +150,8 @@ impl SessionState {
     }
 
     /// After a successful commit: written paths are seen at their new
-    /// version (deleted ones as `absent`), except rebased ones, which become
-    /// unseen (contract point 7: the client marks the file as unseen by the
+    /// version (deleted ones as `absent`), except rebased and live-merged
+    /// ones, which become unseen (contract point 7: the client marks the file as unseen by the
     /// model). The read set was what this commit relied on, so it is
     /// cleared when it was attached.
     pub fn record_commit(&mut self, result: &CommitResult, read_set_attached: bool) {
@@ -162,8 +163,8 @@ impl SessionState {
             };
             self.seen.insert(file.path.clone(), version);
         }
-        for rebased in &result.rebased {
-            self.seen.remove(&rebased.path);
+        for unseen in result.rebased.iter().chain(&result.live_merged) {
+            self.seen.remove(&unseen.path);
         }
         if read_set_attached {
             self.read_set = ReadSet::default();
@@ -568,6 +569,7 @@ mod tests {
             reverts_seq: None,
             replayed: false,
             rebased: Vec::new(),
+            live_merged: Vec::new(),
         };
         state.record_commit(&result, true);
         assert_eq!(state.seen["a.md"], Expect::Version(2));
@@ -592,12 +594,35 @@ mod tests {
                 to_version: 3,
                 over: vec![3, 4],
             }],
+            live_merged: Vec::new(),
         };
         state.record_commit(&result, true);
         assert!(!state.seen.contains_key("a.md"));
         assert_eq!(state.seen["b.md"], Expect::Version(2));
         let error = state.resolve_expect("a.md", None).unwrap_err();
         assert!(matches!(error, CliError::Rejected { .. }));
+    }
+
+    #[test]
+    fn a_file_merged_into_a_live_session_becomes_unseen() {
+        let mut state = state();
+        state.seen.insert("talk.md".into(), Expect::Version(2));
+        let result = CommitResult {
+            seq: 9,
+            epoch: 1,
+            files: vec![committed("talk.md", 5, false)],
+            reverts_seq: None,
+            replayed: false,
+            rebased: Vec::new(),
+            live_merged: vec![follia_core::Rebased {
+                path: "talk.md".into(),
+                from_version: 2,
+                to_version: 4,
+                over: vec![7, 8],
+            }],
+        };
+        state.record_commit(&result, true);
+        assert!(!state.seen.contains_key("talk.md"));
     }
 
     #[test]
@@ -611,6 +636,7 @@ mod tests {
             reverts_seq: None,
             replayed: false,
             rebased: Vec::new(),
+            live_merged: Vec::new(),
         };
         state.record_commit(&result, false);
         assert_eq!(state.seen["b.md"], Expect::Version(1));

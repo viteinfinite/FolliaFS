@@ -25,7 +25,7 @@ import { type AuthenticatedCaller, invalid, OpError, tooLarge } from "../protoco
 import type { CommitFile, NamespaceStore } from "../storage";
 import type { Op, RevertPayload, UncheckedCommitInput } from "../types";
 import { normalizedPath } from "./args";
-import { type CommitResult, MAX_COMMIT_OPS, requireWriteAccess, runCommit } from "./commit";
+import { type CommitResult, type LiveCommitHooks, MAX_COMMIT_OPS, requireWriteAccess, runCommit } from "./commit";
 import { enrichError } from "./conflict";
 
 export function revert(
@@ -33,6 +33,7 @@ export function revert(
   store: NamespaceStore,
   caller: AuthenticatedCaller,
   args: Record<string, unknown>,
+  live?: LiveCommitHooks,
 ): CommitResult {
   requireWriteAccess(caller);
   const request = parseRevertArgs(args);
@@ -46,6 +47,7 @@ export function revert(
     payloadHash: payloadHash.ok,
     revertsSeq: request.seq,
     build: () => buildRevertCommit(store, PathScope.of(caller), request),
+    live,
   });
 }
 

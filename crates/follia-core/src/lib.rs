@@ -29,7 +29,7 @@ pub use commit::{
     evaluate_commit, ChangeKind, CommitInput, CommitPlan, FileChange, Limits, StateView,
 };
 pub use diff::unified_diff;
-pub use edit::str_replace;
+pub use edit::{edit_match_count, str_replace};
 pub use error::{ConflictInfo, CurrentState, FolderSeqKind, FolliaError};
 pub use glob::{any_glob_matches, glob_matches, globs_cover_prefix, normalize_glob, ALL_PATHS};
 pub use hash::content_hash;

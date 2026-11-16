@@ -4,7 +4,9 @@
 // - `<base>/_s/<epoch>-<seq>/<path>`: the file as of commit `seq`, cached for
 //   a year (`immutable`); `404 no-store` from another epoch or past the head,
 //   `410 no-store` below the history floor.
-// - `<base>/_follia/follia.js`: the `follia.fetch()` helper.
+// - `<base>/_follia/follia.js`: the `follia.fetch()` helper;
+//   `<base>/_follia/live.js` and its socket `<base>/_follia/live`: live
+//   pages, which reload on commits (src/site/live.ts).
 // - anything else: the current file, with a 3 s cache and an ETag. HTML is
 //   rewritten so its assets load from snapshot URLs; CSS root-absolute URLs
 //   point into the head snapshot. Directories serve `index.html`; missing
@@ -15,10 +17,12 @@
 // namespace: the Durable Object calls are read-only lookups, and a namespace
 // that was never created answers 404 without being created.
 
+import { NAMESPACE_HEADER } from "../auth";
 import type { NamespaceDO } from "../namespace-do";
 import { contentTypeFor, isCss, isHtml } from "./content-types";
 import { rewriteCss } from "./css";
 import { FOLLIA_JS } from "./follia-js";
+import { LIVE_JS } from "./live-js";
 import { rewriteHtml, scanHtml } from "./html";
 import {
   cacheKey,
@@ -33,6 +37,7 @@ import {
   siteCache,
   siteHeaders,
 } from "./http";
+import { SITE_LIVE_ROUTE } from "./live";
 import { type CurrentSiteFile, isReservedPath, type SiteFile } from "./queries";
 import type { SiteTarget } from "./route";
 import { decodePath, encodePath, HELPER_SEGMENT, SNAPSHOT_SEGMENT } from "./urls";
@@ -84,7 +89,7 @@ async function route(request: Request, site: Site, path: string): Promise<Respon
     return serveSnapshot(request, site, path);
   }
   if (firstSegment === HELPER_SEGMENT) {
-    return path === `/${HELPER_SEGMENT}/follia.js` ? helperScript() : plainStatus(404, "Not Found");
+    return serveHelper(request, site, path);
   }
   return servePage(request, site, path);
 }
@@ -242,8 +247,35 @@ async function serveSnapshot(request: Request, site: Site, encodedPath: string):
 
 // -- helpers ----------------------------------------------------------------
 
-function helperScript(): Response {
-  return new Response(FOLLIA_JS, { headers: siteHeaders("text/javascript; charset=utf-8", HELPER_CACHE) });
+/** `<base>/_follia/...`: the helper scripts and the live-page socket. */
+function serveHelper(request: Request, site: Site, path: string): Promise<Response> | Response {
+  switch (path) {
+    case `/${HELPER_SEGMENT}/follia.js`:
+      return helperScript(FOLLIA_JS);
+    case `/${HELPER_SEGMENT}/live.js`:
+      return helperScript(LIVE_JS);
+    case `/${HELPER_SEGMENT}/live`:
+      return openLiveSocket(request, site);
+    default:
+      return plainStatus(404, "Not Found");
+  }
+}
+
+function helperScript(source: string): Response {
+  return new Response(source, { headers: siteHeaders("text/javascript; charset=utf-8", HELPER_CACHE) });
+}
+
+/**
+ * Hands a live page's WebSocket upgrade to the namespace. Public: no token
+ * is read. The Durable Object gets a fresh request with only the upgrade
+ * and the namespace name, so nothing the client sent reaches it.
+ */
+function openLiveSocket(request: Request, site: Site): Promise<Response> | Response {
+  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    return plainStatus(426, "Upgrade Required: this URL is a WebSocket");
+  }
+  const headers = new Headers({ Upgrade: "websocket", [NAMESPACE_HEADER]: site.namespace });
+  return site.stub.fetch(new Request(`https://namespace.internal${SITE_LIVE_ROUTE}`, { headers }));
 }
 
 /** A 304 when the client's `If-None-Match` matches the response's ETag. */

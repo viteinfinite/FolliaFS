@@ -11,7 +11,7 @@ pub fn str_replace(content: &str, old: &str, new: &str) -> Result<String, Follia
     if old.is_empty() {
         return Err(FolliaError::invalid("edit: `old` must not be empty"));
     }
-    let found = count_matches(content, old);
+    let found = edit_match_count(content, old);
     if found != 1 {
         return Err(FolliaError::MatchCount {
             path: String::new(),
@@ -22,9 +22,15 @@ pub fn str_replace(content: &str, old: &str, new: &str) -> Result<String, Follia
     Ok(content.replacen(old, new, 1))
 }
 
-/// Counts non-overlapping occurrences, then reports a single match as two if
-/// a second, overlapping occurrence starts inside it. Linear in `content`.
-fn count_matches(content: &str, needle: &str) -> usize {
+/// How many times an `edit` anchor matches, as [`str_replace`] counts:
+/// non-overlapping occurrences, except that a single match with a second,
+/// overlapping occurrence starting inside it counts as two. Linear in
+/// `content`. An empty anchor counts as 0 (it is invalid). The writer uses
+/// it to decide whether an agent's `edit` can merge into a live session.
+pub fn edit_match_count(content: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
     let count = content.matches(needle).count();
     if count != 1 {
         return count;
@@ -78,6 +84,15 @@ mod tests {
     #[test]
     fn empty_old_is_invalid() {
         assert_eq!(str_replace("abc", "", "x").unwrap_err().code(), "invalid");
+    }
+
+    #[test]
+    fn match_count_agrees_with_str_replace() {
+        assert_eq!(edit_match_count("a b a", "a"), 2);
+        assert_eq!(edit_match_count("aaa", "aa"), 2);
+        assert_eq!(edit_match_count("hello", "ell"), 1);
+        assert_eq!(edit_match_count("hello", "x"), 0);
+        assert_eq!(edit_match_count("hello", ""), 0);
     }
 
     #[test]

@@ -7,7 +7,7 @@ const EPOCH_NAMESPACES = Array.from({ length: 12 }, (_, index) => `epoch-${index
 
 // Namespaces served as sites by test/site.test.ts: each site test gets its own,
 // so root files (`index.html`, `404.html`) never collide.
-const SITE_NAMESPACES = Array.from({ length: 12 }, (_, index) => `site-${index + 1}`);
+const SITE_NAMESPACES = Array.from({ length: 20 }, (_, index) => `site-${index + 1}`);
 
 // Namespaces of test/audit.test.ts: `log` lists whole namespaces, so each
 // audit test that depends on the full commit list gets its own.
@@ -29,10 +29,11 @@ const CP10_NAMESPACES = Array.from({ length: 48 }, (_, index) => `cp10-${index +
 // that creates files or tokens gets its own.
 const UI_NAMESPACES = Array.from({ length: 6 }, (_, index) => `ui-${index + 1}`);
 
-// Namespaces of test/live.test.ts (live co-editing, CP14): each test gets
+// Namespaces of test/live.test.ts (live-1..32, CP14) and
+// test/live-outside.test.ts (live-41.., CP15): each test gets
 // its own, since sessions, the save alarm and epoch changes are
 // namespace-wide.
-const LIVE_NAMESPACES = Array.from({ length: 32 }, (_, index) => `live-${index + 1}`);
+const LIVE_NAMESPACES = Array.from({ length: 64 }, (_, index) => `live-${index + 1}`);
 
 // Dev tokens for the tests (same format as .dev.vars.example). Namespaces:
 // `demo` and `test` for most tests, `other` to check namespace scoping,

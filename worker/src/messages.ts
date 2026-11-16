@@ -11,7 +11,7 @@ import { checkRequestEpoch } from "./epoch";
 import type { LeaseEvent } from "./leases/events";
 import { lease, type LeaseCaller, leases, release } from "./leases/ops";
 import type { LiveDocs } from "./live/docs";
-import { guardOutsideWrite, touchedByCommit, touchedByRevert } from "./live/guard";
+import { runOutsideWrite, touchedByCommit, touchedByRevert } from "./live/outside-writes";
 import { liveClose, liveOpen, liveUpdate } from "./live/ops";
 import type { LiveContext } from "./live/sessions";
 import type { Outgoing } from "./outbox";
@@ -99,17 +99,23 @@ function runOp(op: string, args: Record<string, unknown>, context: MessageContex
     case "batch":
       return batch(context.store, context.caller, args);
     case "commit":
-      return guardOutsideWrite(liveContext(context), context.caller, args, touchedByCommit(args), () =>
-        announced(commit(context.storage, context.store, context.caller, args), context),
-      );
+      return runOutsideWrite(liveContext(context), context.caller, args, {
+        kind: "commit",
+        touched: touchedByCommit(args),
+        run: (live) => commit(context.storage, context.store, context.caller, args, live),
+        announce: (result) => announce(result, context),
+      });
     case "log":
       return log(context.store, context.caller, args);
     case "blame":
       return blame(context.store, context.caller, args);
     case "revert":
-      return guardOutsideWrite(liveContext(context), context.caller, args, touchedByRevert(context.store, args), () =>
-        announced(revert(context.storage, context.store, context.caller, args), context),
-      );
+      return runOutsideWrite(liveContext(context), context.caller, args, {
+        kind: "revert",
+        touched: touchedByRevert(context.store, args),
+        run: (live) => revert(context.storage, context.store, context.caller, args, live),
+        announce: (result) => announce(result, context),
+      });
     case "subscribe": {
       const subscriber = { connId: context.connId, caller: context.caller };
       const outcome = subscribe(context.store, context.subscriptions, subscriber, args);
@@ -155,11 +161,10 @@ function leaseCaller(context: MessageContext): LeaseCaller {
 }
 
 /** Records a new commit for the change stream; a replayed retry announces nothing. */
-function announced(result: CommitResult, context: MessageContext): CommitResult {
+function announce(result: CommitResult, context: MessageContext): void {
   if (result.replayed !== true) {
     context.outbox.push({ type: "change", seq: result.seq });
   }
-  return result;
 }
 
 function liveContext(context: MessageContext): LiveContext {

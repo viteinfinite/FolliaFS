@@ -247,6 +247,12 @@ pub struct CommitResult {
     /// (contract point 7). The model has not seen the result of those files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebased: Vec<Rebased>,
+    /// The edits merged into a live co-editing session over the humans'
+    /// saves since the version the caller expected (spec "Live co-editing"
+    /// point 6). Same shape as `rebased`, and the same consequence: the
+    /// model has not seen the result of those files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_merged: Vec<Rebased>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -726,6 +732,23 @@ mod tests {
         assert!(serde_json::to_value(&plain)
             .unwrap()
             .get("rebased")
+            .is_none());
+    }
+
+    #[test]
+    fn commit_result_lists_edits_merged_into_a_live_session() {
+        let result: CommitResult = serde_json::from_value(json!({
+            "seq": 12, "epoch": 1, "files": [],
+            "live_merged": [{"path": "a.md", "from_version": 4, "to_version": 6, "over": [10, 11]}]
+        }))
+        .unwrap();
+        assert_eq!(result.live_merged[0].to_version, 6);
+        assert!(result.rebased.is_empty());
+        let plain: CommitResult =
+            serde_json::from_value(json!({"seq": 9, "epoch": 1, "files": []})).unwrap();
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("live_merged")
             .is_none());
     }
 }

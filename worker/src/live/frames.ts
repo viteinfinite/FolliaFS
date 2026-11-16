@@ -11,7 +11,12 @@
 //   history budget is full); the session keeps the text and retries.
 // - `live_end`: the session ended; editors go back to plain mode on
 //   `version` (the session's final save). `reason` is "alone" (one editor
-//   left) or "outside_write" (another writer is about to change the file).
+//   left), "deleted", "moved" or "reverted" (a commit, announced right
+//   after this frame, deleted, moved or reverted the file), or
+//   "outside_write" (an outside write left a document too large to keep).
+// - Outside writes that keep the session reach editors as a `live_update`
+//   (a minimal diff, made by the server), then `live_saved` naming the
+//   writer: the write itself is the session's new saved version.
 
 import type { ErrorBody } from "../protocol";
 
@@ -23,7 +28,7 @@ export interface SessionView {
   state: string;
 }
 
-export type LiveEndReason = "alone" | "outside_write";
+export type LiveEndReason = "alone" | "deleted" | "moved" | "reverted" | "outside_write";
 
 export type LiveFrame =
   | ({ op: "live_start"; path: string } & SessionView)

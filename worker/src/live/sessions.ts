@@ -12,9 +12,9 @@
 // - When fewer than two editors are left, the session saves and ends; the
 //   remaining editor gets `live_end` and returns to plain mode.
 // - An outside write to a file with a session (commit, revert, delete,
-//   move) first saves and ends the session, then runs its own version
-//   check (src/live/guard.ts): the CP14 interim before CP15 turns outside
-//   writes into Yjs updates.
+//   move) first saves the session, then runs its own version check; if it
+//   lands, the session gets the new text as a Yjs update, or ends for a
+//   delete, move or revert (src/live/outside-writes.ts).
 //
 // A save that fails (schema rules added since, the history budget full)
 // keeps the session and its text, tells the editors, and is retried by the
@@ -251,27 +251,23 @@ export function sessionsTouched(ctx: LiveContext, touched: Touched): SessionRow[
 }
 
 /**
- * Saves and ends `sessions` before an outside write. Returns the files
- * whose session ended (to start a new one after the write), and the error
- * to refuse the write with when a session could not be saved: the write
- * must neither overwrite the session's text nor be overwritten by it.
+ * Saves `sessions` before an outside write (spec "Live co-editing" point 5),
+ * each in its own transaction: the write then runs its version check
+ * against the humans' latest text. Throws the error that refuses the write
+ * when a session cannot be saved: the write must neither overwrite the
+ * session's text nor be overwritten by it.
  */
-export function endBeforeOutsideWrite(ctx: LiveContext, sessions: SessionRow[]): { ended: string[]; refusal: OpError | null } {
-  const ended: string[] = [];
+export function saveBeforeOutsideWrite(ctx: LiveContext, sessions: SessionRow[]): void {
   for (const session of sessions) {
     if (!saveSession(ctx, session)) {
-      const refusal = new OpError({
+      throw new OpError({
         status: "conflict",
         scope: "live_session",
         path: session.path,
         message: `${session.path} is being co-edited live and its latest text cannot be saved yet; try again later`,
       });
-      return { ended, refusal };
     }
-    endSession(ctx, session, "outside_write");
-    ended.push(session.path);
   }
-  return { ended, refusal: null };
 }
 
 /**

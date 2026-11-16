@@ -317,6 +317,13 @@ pub fn ydoc_text(state: &[u8]) -> Result<String, JsError> {
     follia_ydoc::text(state).map_err(|error| JsError::new(&error.to_string()))
 }
 
+/// How many times an `edit` anchor `old` matches in `content`, counted as
+/// the `edit` operation counts (overlaps are ambiguous; empty is 0).
+#[wasm_bindgen]
+pub fn edit_match_count(content: &str, old: &str) -> u32 {
+    u32::try_from(follia_core::edit_match_count(content, old)).unwrap_or(u32::MAX)
+}
+
 /// An update turning the text of the document `state` into `new_text` (one
 /// minimal replacement, UTF-16 offsets). Throws when the state is malformed.
 #[wasm_bindgen]

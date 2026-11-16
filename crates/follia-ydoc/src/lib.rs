@@ -112,36 +112,58 @@ pub struct TextChange {
 }
 
 /// The smallest single replacement that turns `old` into `new`: everything
-/// between their common prefix and common suffix. Works on whole characters,
-/// so it never splits a surrogate pair; positions are in UTF-16 units.
+/// between their common prefix and common suffix (spec "Live co-editing"
+/// point 7: a minimal character diff in UTF-16 offsets).
+///
+/// It works on whole units, never splitting one: a character (so never the
+/// two halves of a surrogate pair) or a `\r\n` line ending, which counts as
+/// one unit so a change of line ending style replaces the whole ending.
+/// Combining marks are characters of their own: the text is exact either
+/// way. Positions are in UTF-16 units.
 pub fn utf16_diff(old: &str, new: &str) -> TextChange {
-    let old_chars: Vec<char> = old.chars().collect();
-    let new_chars: Vec<char> = new.chars().collect();
-    let prefix = old_chars
+    let old_units = units(old);
+    let new_units = units(new);
+    let prefix = old_units
         .iter()
-        .zip(&new_chars)
+        .zip(&new_units)
         .take_while(|(a, b)| a == b)
         .count();
-    let max_suffix = old_chars.len().min(new_chars.len()) - prefix;
-    let suffix = old_chars
+    let max_suffix = old_units.len().min(new_units.len()) - prefix;
+    let suffix = old_units
         .iter()
         .rev()
-        .zip(new_chars.iter().rev())
+        .zip(new_units.iter().rev())
         .take(max_suffix)
         .take_while(|(a, b)| a == b)
         .count();
-    let deleted = &old_chars[prefix..old_chars.len() - suffix];
     TextChange {
-        start: utf16_len(&old_chars[..prefix]),
-        delete: utf16_len(deleted),
-        insert: new_chars[prefix..new_chars.len() - suffix].iter().collect(),
+        start: utf16_len(&old_units[..prefix]),
+        delete: utf16_len(&old_units[prefix..old_units.len() - suffix]),
+        insert: new_units[prefix..new_units.len() - suffix].concat(),
     }
 }
 
-fn utf16_len(chars: &[char]) -> u32 {
+/// The units a diff never splits: characters, with `\r\n` as one unit.
+fn units(text: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let length = if rest.starts_with("\r\n") {
+            2
+        } else {
+            first.len_utf8()
+        };
+        let (unit, tail) = rest.split_at(length);
+        units.push(unit);
+        rest = tail;
+    }
+    units
+}
+
+fn utf16_len(units: &[&str]) -> u32 {
     // Files are capped at 4 MiB, far below u32::MAX code units.
-    let units: usize = chars.iter().map(|c| c.len_utf16()).sum();
-    u32::try_from(units).unwrap_or(u32::MAX)
+    let count: usize = units.iter().map(|unit| unit.encode_utf16().count()).sum();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Splits `framed` (each update preceded by its length as a little-endian
@@ -302,6 +324,141 @@ mod tests {
                 insert: String::new()
             }
         );
+    }
+
+    #[test]
+    fn utf16_diff_keeps_crlf_line_endings_whole() {
+        assert_eq!(
+            utf16_diff("a\r\nb", "a\nb"),
+            TextChange {
+                start: 1,
+                delete: 2,
+                insert: "\n".to_string()
+            }
+        );
+        assert_eq!(
+            utf16_diff("a\r\n", "a\r\nb\r\n"),
+            TextChange {
+                start: 3,
+                delete: 0,
+                insert: "b\r\n".to_string()
+            }
+        );
+        // A lone "\r" becoming "\r\n" is one ending replaced by another.
+        assert_eq!(
+            utf16_diff("a\rb", "a\r\nb"),
+            TextChange {
+                start: 1,
+                delete: 1,
+                insert: "\r\n".to_string()
+            }
+        );
+    }
+
+    /// Applies the server's diff update for `target` to `state` and checks the text.
+    fn assert_diff_reaches(state: &[u8], target: &str) {
+        let update = diff_update(state, target).unwrap();
+        let merged = apply_updates(state, &[&update]).unwrap();
+        assert_eq!(
+            super::text(&merged.state).unwrap(),
+            target,
+            "target {target:?}"
+        );
+        assert_eq!(merged.text_bytes, target.len());
+    }
+
+    #[test]
+    fn diff_update_handles_emoji_and_surrogate_pairs() {
+        let state = seed("a😀b 👩‍👩‍👧 c");
+        for target in ["a😁b 👩‍👩‍👧 c", "a😀😀b 👩‍👩‍👧 c", "ab 👩‍👩‍👧 c", "a😀b 👩‍👩‍👦 c", "😀", ""]
+        {
+            assert_diff_reaches(&state, target);
+        }
+        // Emoji sharing their high surrogate: the diff replaces whole characters.
+        assert_eq!(utf16_diff("x😀", "x😁").start, 1);
+        assert_eq!(utf16_diff("x😀", "x😁").delete, 2);
+    }
+
+    #[test]
+    fn diff_update_handles_combining_characters() {
+        // "e" + COMBINING ACUTE ACCENT, versus the precomposed "é".
+        let decomposed = "cafe\u{301} ok";
+        let state = seed(decomposed);
+        for target in [
+            "café ok",
+            "cafe\u{301}\u{302} ok",
+            "cafe ok",
+            "caf\u{301} ok",
+            "cafe\u{301}\u{301} ok",
+        ] {
+            assert_diff_reaches(&state, target);
+        }
+    }
+
+    #[test]
+    fn diff_update_handles_line_endings() {
+        let state = seed("one\r\ntwo\r\n");
+        for target in [
+            "one\ntwo\n",
+            "one\r\ntwo\r\nthree\r\n",
+            "one\r\n\r\ntwo\r\n",
+            "one\rtwo",
+        ] {
+            assert_diff_reaches(&state, target);
+        }
+    }
+
+    #[test]
+    fn an_outside_write_keeps_a_concurrent_insert_at_the_cursor() {
+        // An editor types at its cursor (offset 6) while the server turns the
+        // same version into an agent's text: both survive, the typing where it was.
+        let state = seed("Hello world\n");
+        let typing = peer_edit(&state, 51, 6, 0, "brave ");
+        let agent = diff_update(&state, "Hello world!\nBy the agent 🎻\n").unwrap();
+        let expected = "Hello brave world!\nBy the agent 🎻\n";
+        for order in [[&typing, &agent], [&agent, &typing]] {
+            let merged = apply_updates(&state, &[order[0], order[1]]).unwrap();
+            assert_eq!(super::text(&merged.state).unwrap(), expected);
+        }
+        // The editor, having typed, receives the server's update afterwards.
+        let editor = apply_updates(&state, &[&typing]).unwrap();
+        let received = apply_updates(&editor.state, &[&agent]).unwrap();
+        assert_eq!(super::text(&received.state).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_outside_write_at_the_same_place_as_typing_keeps_both() {
+        let state = seed("ab");
+        let typing = peer_edit(&state, 61, 1, 0, "X");
+        let agent = diff_update(&state, "aYb").unwrap();
+        let merged = apply_updates(&state, &[&typing, &agent]).unwrap();
+        let text = super::text(&merged.state).unwrap();
+        assert!(text == "aXYb" || text == "aYXb", "{text}");
+        // Every peer converges on the same text, whatever the order.
+        let other = apply_updates(&state, &[&agent, &typing]).unwrap();
+        assert_eq!(super::text(&other.state).unwrap(), text);
+    }
+
+    #[test]
+    fn diff_updates_reach_every_target_in_a_sweep() {
+        let texts = [
+            "",
+            "a",
+            "abc",
+            "a\r\nb",
+            "😀",
+            "😀😁",
+            "e\u{301}",
+            "é",
+            "La Follia\nCorelli 🎻\n",
+            "La Follia\r\nVivaldi\r\n",
+        ];
+        for from in texts {
+            let state = seed(from);
+            for to in texts {
+                assert_diff_reaches(&state, to);
+            }
+        }
     }
 
     #[test]

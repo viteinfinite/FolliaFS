@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of live co-editing (CP14) in two real browsers, against
-# `pnpm dev`.
+# End-to-end check of live co-editing (CP14, CP15) in two real browsers,
+# and of live pages (CP15), against `pnpm dev`.
 #
 # Usage, with `pnpm dev` running in worker/ (worker/.dev.vars copied from
 # the example) and agent-browser installed (`npm i -g agent-browser`):
@@ -15,7 +15,17 @@
 #   3. both type; each sees the other's text;
 #   4. while A keeps typing, `follia log` shows a new human version about
 #      every 15 s, attributed to the typists (author + co_authors);
-#   5. B closes: A returns to plain mode, and the server has every word.
+#   5. A types; meanwhile the agent's `follia edit` (based on a version
+#      older than the typing) merges into the session: exit 0, it lands in
+#      both windows with no conflict and A's typing is kept;
+#   6. the agent's `follia write` on a version older than A's latest typing
+#      exits 3 with a diff (the session is saved first), and the windows
+#      stay live;
+#   7. B closes: A returns to plain mode, and the server has every word;
+#   8. B opens the file again (both live), then `follia rm` ends the
+#      session in both windows, which close the deleted file;
+#   9. a third window opens a site page using /_follia/live.js; a commit
+#      to the page reloads it.
 #
 # Environment: FOLLIA_URL (default ws://localhost:8787; the UI is opened on
 # 127.0.0.1 at the same port), AGENT_TOKEN, HUMAN_TOKEN, ADMIN_TOKEN
@@ -53,9 +63,11 @@ FOLLIA="$ROOT/target/debug/follia"
 WORK="$(mktemp -d)"
 A="follia-live-a-$$"
 B="follia-live-b-$$"
+C="follia-live-c-$$"
 cleanup() {
   agent-browser --session "$A" close >/dev/null 2>&1 || true
   agent-browser --session "$B" close >/dev/null 2>&1 || true
+  agent-browser --session "$C" close >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -69,6 +81,7 @@ fail() {
   echo "FAIL $1" >&2
   win "$A" screenshot "$SHOTS/failure-a.png" >/dev/null 2>&1 || true
   win "$B" screenshot "$SHOTS/failure-b.png" >/dev/null 2>&1 || true
+  win "$C" screenshot "$SHOTS/failure-c.png" >/dev/null 2>&1 || true
   exit 1
 }
 # wait_for WINDOW JS_CONDITION LABEL [TRIES]: polls the page (0.2 s per try, 100 tries).
@@ -174,12 +187,66 @@ assert all(g >= 14000 for g in gaps), "saves come about every 15 s, not more oft
 echo "$saves" | grep -q '"admin"' || fail "a save is attributed to admin (B typed in the first window)"
 pass "follia log: $count live versions while typing"
 
-# --- 5. back to one editor ------------------------------------------------------------------
+# --- 5. an agent's edit merges into the session ---------------------------------------------
+
+# The agent reads now; A then types, so the edit is based on a version older than A's typing.
+agent read "$FILE" >/dev/null
+type_at "$A" end "A keeps typing. "
+wait_for "$B" 'document.querySelector("textarea.editor").value.includes("A keeps typing.")' "B sees A's new typing"
+set +e
+edit_out="$(agent edit "$FILE" --old "An abstract about files." --new "An abstract about files that agents and people share live." -m "Agent edit during a live session")"
+edit_code=$?
+set -e
+[ "$edit_code" -eq 0 ] || fail "follia edit during the session exits 0 (got $edit_code: $edit_out)"
+echo "$edit_out" | python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+merged = result.get("live_merged", [])
+assert len(merged) == 1, result
+print("  edit landed as v%s (seq %s), merged over seqs %s" % (result["files"][0]["version"], result["seq"], merged[0]["over"]))
+' || fail "the edit is reported as merged into the session (live_merged)"
+merged='(() => { const v = document.querySelector("textarea.editor").value; return v.includes("people share live.") && v.includes("A keeps typing."); })()'
+wait_for "$A" "$merged" "the agent's edit reaches A, keeping A's typing"
+wait_for "$B" "$merged" "the agent's edit reaches B"
+for window in "$A" "$B"; do
+  wait_for "$window" 'document.querySelector(".file-header .status")?.textContent.startsWith("Live")' "still live, no conflict view"
+  wait_for "$window" 'document.querySelector(".file-header .version")?.textContent.includes("claude-agent")' "the window names the agent's version"
+done
+[ "$(text_of "$A")" = "$(text_of "$B")" ] || fail "both windows show the same text after the agent's edit"
+win "$A" screenshot "$SHOTS/3-window-a-agent-edit.png" >/dev/null
+win "$B" screenshot "$SHOTS/3-window-b-agent-edit.png" >/dev/null
+pass "follia edit (exit 0) merged into the session: both windows have it, A's typing kept"
+
+# --- 6. a whole-file write on an old version conflicts ------------------------------------------
+
+agent read "$FILE" >/dev/null
+type_at "$B" start "B again. "
+wait_for "$A" 'document.querySelector("textarea.editor").value.startsWith("B again.")' "A sees B's typing"
+sleep 1
+set +e
+write_out="$(printf 'The agent rewrites everything.\n' | agent write "$FILE" -m "Stale whole-file write")"
+write_code=$?
+set -e
+[ "$write_code" -eq 3 ] || fail "a stale follia write exits 3 (got $write_code)"
+echo "$write_out" | python3 -c '
+import json, sys
+error = json.load(sys.stdin)
+assert error["status"] == "conflict", error
+assert "+B again." in (error.get("diff") or ""), error.get("diff")
+print("  conflict: v%s -> v%s, diff shows the typing" % (error["expected"], error["current_version"]))
+' || fail "the conflict carries a diff with B's typing"
+for window in "$A" "$B"; do
+  wait_for "$window" 'document.querySelector(".file-header .status")?.textContent.startsWith("Live")' "still live after the refused write"
+done
+agent read "$FILE" --raw | grep -q "B again." || fail "B's typing was saved before the write was checked"
+pass "follia write on an old version: exit 3 with a diff; the windows stay live"
+
+# --- 7. back to one editor ------------------------------------------------------------------
 
 win "$B" close >/dev/null
 wait_for "$A" '!document.querySelector(".file-header .status")?.textContent.startsWith("Live")' "A back to plain mode"
 wait_for "$A" 'document.querySelector(".file-header .status")?.textContent === "Saved"' "A saved in plain mode"
-win "$A" screenshot "$SHOTS/3-window-a-plain.png" >/dev/null
+win "$A" screenshot "$SHOTS/5-window-a-plain.png" >/dev/null
 content="$(agent read "$FILE" --raw)"
 for word in "A types at the end." "B types at the start." "w18"; do
   echo "$content" | grep -q "$word" || fail "the server has \"$word\""
@@ -192,5 +259,38 @@ type_at "$A" end "plain again."
 wait_for "$A" 'document.querySelector(".file-header .status")?.textContent === "Saved"' "plain autosave after the session"
 agent read "$FILE" --raw | grep -q "plain again." || fail "plain autosave works after the session"
 pass "plain autosave works again"
+
+# --- 8. delete ends the session in both windows ----------------------------------------------------
+
+sign_in_and_open "$B" "$ADMIN_TOKEN"
+wait_for "$B" 'document.querySelector(".file-header .status")?.textContent.startsWith("Live")' "B joins again"
+wait_for "$A" 'document.querySelector(".file-header .status")?.textContent.startsWith("Live")' "A joins again"
+agent read "$FILE" >/dev/null
+rm_out="$(agent rm "$FILE" -m "Delete during a live session")" || fail "follia rm exits 0 ($rm_out)"
+for window in "$A" "$B"; do
+  wait_for "$window" 'document.querySelector("textarea.editor") === null && document.body.textContent.includes("was deleted")' "the deleted file closes ($window)"
+done
+win "$A" screenshot "$SHOTS/6-window-a-deleted.png" >/dev/null
+win "$B" screenshot "$SHOTS/6-window-b-deleted.png" >/dev/null
+pass "follia rm ended the session: both windows closed the file"
+
+# --- 9. a live page reloads on commit -----------------------------------------------------------------
+
+PAGE="live-e2e/index.html"
+page() { printf '<!doctype html>\n<html><head><title>Live page</title>\n<script src="/_follia/live.js"></script></head>\n<body><h1>%s</h1></body></html>\n' "$1"; }
+if agent read "$PAGE" | grep -q '"not_found"'; then
+  page "Version 1" | agent write "$PAGE" --create -m "A live page" >/dev/null
+else
+  page "Version 1" | agent write "$PAGE" -m "Reset the live page" >/dev/null
+fi
+SITE_URL="$HTTP_URL/site/demo/live-e2e/"
+win "$C" open "$SITE_URL" >/dev/null
+wait_for "$C" 'document.querySelector("h1")?.textContent === "Version 1"' "the page shows version 1"
+js "$C" 'window.followLiveMarker = "before"; true' >/dev/null
+sleep 1
+page "Version 2" | agent write "$PAGE" -m "Change the live page" >/dev/null
+wait_for "$C" 'document.querySelector("h1")?.textContent === "Version 2" && window.followLiveMarker === undefined' "the page reloads with version 2"
+win "$C" screenshot "$SHOTS/7-live-page-reloaded.png" >/dev/null
+pass "the site page reloaded on commit ($(js "$C" 'document.querySelector("meta[name=follia-seq]").content'))"
 
 echo "All live steps passed. Screenshots in $SHOTS"

@@ -18,9 +18,14 @@
 // server starts a session and this editor joins it (src/logic/handoff.ts
 // decides how); the textarea is then bound to a Yjs document
 // (src/logic/live-doc.ts), edits go out as updates every ~250 ms and the
-// server saves every 15 s. When the session ends (`live_end`), or turns
-// out to be stale, the editor returns to plain mode on the version the
-// session saved, keeping anything not yet stored as unsaved text.
+// server saves every 15 s. An agent's write that lands meanwhile arrives
+// as a server-made update (`live_update`, then `live_saved` naming the
+// writer), merged like another editor's typing: the cursor and unsent
+// typing are kept. When the session ends (`live_end`: one editor left, or
+// the file was deleted, moved or reverted), or turns out to be stale, the
+// editor returns to plain mode on the version the session saved, keeping
+// anything not yet stored as unsaved text; the commit that ended it then
+// arrives as a normal change.
 
 import { button, el, replaceChildren } from "./dom";
 import {
@@ -110,6 +115,8 @@ export class FileEditor {
   private live: LiveDoc | null = null;
   /** A session offered but not joined yet. */
   private offer: Offer | null = null;
+  /** Who made the session's last saved version (a typist, or an agent whose write merged in). */
+  private liveSavedBy: string | null = null;
   /** True once `live_open` registered this editor (a file with a schema never is). */
   private liveRegistered = false;
   private sendTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,8 +234,9 @@ export class FileEditor {
     }
     void this.history.reload();
     if (this.live !== null) {
-      // The session's own saves (`live_saved` tells us); an outside write
-      // ends the session first (`live_end`), so it is handled in plain mode.
+      // The session's saves and outside writes that merged into it arrive
+      // as live frames; a delete, move or revert ends the session first
+      // (`live_end`), so its change is handled in plain mode.
       return;
     }
     if (file.version > this.state.base.version) {
@@ -569,6 +577,7 @@ export class FileEditor {
       case "live_saved":
         if (live?.sessionId === frame.session_id) {
           live.savedVersion = frame.version;
+          this.liveSavedBy = frame.author;
           this.error = null;
           this.render();
         }
@@ -657,6 +666,7 @@ export class FileEditor {
   /** Back to plain mode on `base`, keeping the text: anything beyond the base is unsaved. */
   private leaveLive(base: Base): void {
     this.live = null;
+    this.liveSavedBy = null;
     clearTimeout(this.sendTimer);
     this.state = rebased(base, this.textarea.value, Date.now());
     this.render();
@@ -781,7 +791,8 @@ export class FileEditor {
     if (this.closed) {
       return;
     }
-    this.versionLabel.textContent = `v${this.live?.savedVersion ?? this.state.base.version}`;
+    const savedBy = this.live !== null && this.liveSavedBy !== null ? ` by ${this.liveSavedBy}` : "";
+    this.versionLabel.textContent = `v${this.live?.savedVersion ?? this.state.base.version}${savedBy}`;
     this.statusLine.textContent = this.statusText();
     this.statusLine.className = `status ${this.statusTone()}`;
 
