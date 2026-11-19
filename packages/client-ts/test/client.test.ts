@@ -66,7 +66,7 @@ describe("requests", () => {
   it("offer the token as a subprotocol and keep the hello", async () => {
     server.hello = { epoch: 3, head_seq: 9 };
     const [follia, connection] = await connectClient();
-    expect(connection.protocols).toEqual(["follia.v1", "follia.token.secret-token"]);
+    expect(connection.protocols).toEqual(["follia.v1", "follia.token.secret-token", "follia.auth-close"]);
     expect(follia.hello).toEqual({ epoch: 3, head_seq: 9 });
   });
 
@@ -375,6 +375,18 @@ describe("leases", () => {
 });
 
 describe("a refused token", () => {
+  it("ends queued work when the token is refused before hello on reconnect", async () => {
+    const closed = vi.fn();
+    const [follia, connection] = await connectClient(closed);
+    const pending = follia.commit({ ops: [] });
+    await connection.nextRequest();
+    server.refuseToken = true;
+    connection.drop();
+    await expect(pending).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(follia.list()).rejects.toBeInstanceOf(ForbiddenError);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
   it("stops the client: no reconnect, onClose with a ForbiddenError", async () => {
     const closes: Error[] = [];
     const [follia, connection] = await connectClient((error) => closes.push(error));

@@ -112,7 +112,7 @@ async function openSocket(request: Request, env: Env, namespace: string): Promis
 
   const auth = await authenticate(incoming, env, namespace);
   if (!auth.ok) {
-    return auth.response;
+    return socketAuthResponse(auth.response, protocols);
   }
 
   // A fresh set of headers: the internal ones are only ever set here.
@@ -125,7 +125,21 @@ async function openSocket(request: Request, env: Env, namespace: string): Promis
   if (protocols.length > 0) {
     headers.set("Sec-WebSocket-Protocol", PROTOCOL);
   }
-  return namespaceStub(env, namespace).fetch(new Request("https://namespace.internal/ws", { headers }));
+  const response = await namespaceStub(env, namespace).fetch(new Request("https://namespace.internal/ws", { headers }));
+  return socketAuthResponse(response, protocols);
+}
+
+// Browsers hide HTTP handshake failures. Opted-in clients can distinguish a
+// credential refusal from a network outage by its application close code.
+// This socket is closed here and never attached to a namespace.
+function socketAuthResponse(response: Response, protocols: string[]): Response {
+  if ((response.status !== 401 && response.status !== 403) || !protocols.includes("follia.auth-close")) {
+    return response;
+  }
+  const { 0: client, 1: server } = new WebSocketPair();
+  server.accept();
+  server.close(4003, "token refused");
+  return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": PROTOCOL } });
 }
 
 /**

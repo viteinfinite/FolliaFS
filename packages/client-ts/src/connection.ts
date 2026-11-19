@@ -77,18 +77,26 @@ export class Connection {
     WebSocketImpl: WebSocketConstructor = globalThis.WebSocket,
   ): Promise<Connection> {
     const endpoint = `${socketBase(url)}/v1/ns/${encodeURIComponent(namespace)}/ws`;
-    const socket = new WebSocketImpl(endpoint, [PROTOCOL, TOKEN_PROTOCOL_PREFIX + token]);
+    const socket = new WebSocketImpl(endpoint, [PROTOCOL, TOKEN_PROTOCOL_PREFIX + token, "follia.auth-close"]);
     return new Promise((resolve, reject) => {
       const stopWaiting = () => {
         clearTimeout(timer);
         socket.removeEventListener("message", onFirstFrame);
-        socket.removeEventListener("close", failBeforeHello);
+        socket.removeEventListener("close", closeBeforeHello);
         socket.removeEventListener("error", failBeforeHello);
       };
       const failBeforeHello = () => {
         stopWaiting();
         socket.close();
         reject(new TransportError(`could not connect to ${endpoint}`));
+      };
+      const closeBeforeHello = (event: CloseEvent) => {
+        if (event.code === 4003) {
+          stopWaiting();
+          reject(new ForbiddenError({ status: "forbidden", message: event.reason || "token refused" }));
+          return;
+        }
+        failBeforeHello();
       };
       const onFirstFrame = (event: MessageEvent) => {
         const frame = parseFrame(event.data);
@@ -105,7 +113,7 @@ export class Connection {
       };
       const timer = setTimeout(failBeforeHello, HELLO_TIMEOUT_MS);
       socket.addEventListener("message", onFirstFrame);
-      socket.addEventListener("close", failBeforeHello);
+      socket.addEventListener("close", closeBeforeHello);
       socket.addEventListener("error", failBeforeHello);
     });
   }

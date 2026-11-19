@@ -303,7 +303,11 @@ export class FolliaClient {
       try {
         this.attach(await this.open(), true);
         return;
-      } catch {
+      } catch (error) {
+        if (error instanceof ForbiddenError) {
+          this.stop(error);
+          return;
+        }
         // Still unreachable: wait longer and try again.
       }
     }

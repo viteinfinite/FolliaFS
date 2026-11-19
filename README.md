@@ -37,6 +37,8 @@ cp worker/.dev.vars.example worker/.dev.vars
 
 **Issued tokens** are created by an admin of a namespace and live in that namespace's database (only their SHA-256 is stored). Each has a name (the identity recorded on its commits), a kind (`agent`, `human`, or `backend`, which commits as `system`), read or write access, path globs (`*` within a segment, `**` across segments; default `**`), an admin flag and an expiry (1 minute to 1 year). A token's globs limit every op: naming a path outside them (read, blame, log of a path, a commit's ops or read set, revert) is `forbidden`; `list` and `log` leave other paths out, and a listed folder's `membership_seq`/`content_seq` count only visible paths, which is also how the token's folder preconditions are checked. Writes under `.follia/` need an admin. An expired token is refused at the upgrade (401) and on its socket's next request; revoking a token closes its sockets. A refused socket receives `{"op": "forbidden", "message"}` and is closed with code 4003.
 
+The TypeScript client also offers the optional `follia.auth-close` subprotocol. On an authentication refusal the Worker closes that socket with code 4003 before sending a hello. This lets browsers report a terminal credential error and release queued requests during reconnect. Other clients continue to receive HTTP 401 or 403 at the handshake.
+
 The tests use their own tokens, set in `worker/vitest.config.ts`.
 
 ### WebSocket protocol

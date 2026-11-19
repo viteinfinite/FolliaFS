@@ -12,6 +12,8 @@ export interface Hello {
 export type ReadPath = string | { path: string; if_hash?: string; since_version?: number };
 
 export interface ReadOptions {
+  /** Epoch of the snapshot or file versions the caller is reading. */
+  epoch?: number;
   /** Read every file as of this commit (a snapshot). */
   at_seq?: number;
 }
@@ -130,6 +132,7 @@ export interface CommitResult {
 }
 
 export interface LogRequest {
+  epoch?: number;
   path?: string;
   prefix?: string;
   before_seq?: number;

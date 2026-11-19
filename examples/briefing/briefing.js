@@ -62,7 +62,7 @@ async function execute(client) {
       message: budget ? "Draft pilot budget" : "Set monthly plan price",
       ops: paths.map(path => ({ op: "write", path, content, expect: "absent" })),
     }));
-    draft = note("Read initial versions", await client.read(paths));
+    draft = note("Read initial versions", await client.read(paths, { at_seq: seed.seq, epoch: seed.epoch }));
     showFiles(draft);
     heading.textContent = budget ? "Set the director’s cap." : "Choose the launch price.";
     copy.textContent = budget ? "The agent holds a copy of its draft. Save the director’s decision before the agent submits that copy." :
@@ -75,10 +75,11 @@ async function execute(client) {
   } else if (stage === 1) {
     const content = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(input.valueAsNumber);
     release = note("Commit change", await client.commit({
+      epoch: draft.epoch,
       message: (budget ? "Approve pilot cap of " : "Publish monthly price of ") + content,
       ops: draft.files.map(file => ({ op: "write", path: file.path, content, expect: file.version })),
     }));
-    showFiles(note("Read published snapshot", await client.read(paths, { at_seq: release.seq })));
+    showFiles(note("Read published snapshot", await client.read(paths, { at_seq: release.seq, epoch: release.epoch })));
     $("#edit").hidden = true;
     $("#phase").textContent = "02 / 03 · Published #" + release.seq;
     heading.textContent = budget ? "Challenge the approved cap." : "Reverse this release.";
@@ -91,6 +92,7 @@ async function execute(client) {
       try {
         const unexpected = await client.commit({
           message: "Submit earlier agent draft",
+          epoch: draft.epoch,
           ops: [{ op: "write", path: original.path, content: original.content, expect: original.version }],
         });
         note("Agent write accepted", unexpected);
@@ -100,11 +102,11 @@ async function execute(client) {
         note("Agent write rejected", error.body);
       }
     } else {
-      note("Revert release", await client.revert({ seq: release.seq, message: "Restore previous plan price" }));
+      note("Revert release", await client.revert({ seq: release.seq, epoch: release.epoch, paths, message: "Restore previous plan price" }));
     }
-    const current = note("Read current files", await client.read(paths));
+    const current = note("Read current files", await client.read(paths, { epoch: release.epoch }));
     showFiles(current);
-    note("Read commit history", await client.log({ prefix: prefix + "/" }));
+    note("Read commit history", await client.log({ prefix: prefix + "/", epoch: release.epoch }));
     $("#phase").textContent = "03 / 03 · " + (budget ? "Conflict" : "Reverted");
     heading.textContent = budget ? "The agent’s draft was rejected." : "The release was reversed.";
     copy.textContent = budget ? `The agent tried to save ${draft.files[0].content} using version ${draft.files[0].version}. FolliaFS rejected that write. The budget file still reads ${current.files[0].content} at version ${current.files[0].version}.` :

@@ -73,6 +73,7 @@ export class FakeConnection {
 export class FakeServer {
   /** What the next connections are told in `hello`. */
   hello = { epoch: 1, head_seq: 0 };
+  refuseToken = false;
   private readonly connections = new Queue<FakeConnection>();
 
   private constructor(
@@ -80,6 +81,10 @@ export class FakeServer {
     readonly url: string,
   ) {
     server.on("connection", (socket, request) => {
+      if (this.refuseToken) {
+        socket.close(4003, "token refused");
+        return;
+      }
       const offered = String(request.headers["sec-websocket-protocol"] ?? "")
         .split(",")
         .map((protocol) => protocol.trim());

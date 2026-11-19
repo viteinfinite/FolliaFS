@@ -27,6 +27,15 @@ describe("WebSocket auth", () => {
     allowed.webSocket?.close();
   });
 
+  it.each([OTHER_TOKEN, "unknown-token"])("signals a refused credential to opted-in socket clients", async (token) => {
+    const response = await upgrade("demo", { "Sec-WebSocket-Protocol": `follia.v1, follia.token.${token}, follia.auth-close` });
+    expect(response.status).toBe(101);
+    const socket = response.webSocket!;
+    const closed = new Promise<number>((resolve) => socket.addEventListener("close", e => resolve(e.code)));
+    socket.accept();
+    expect(await closed).toBe(4003);
+  });
+
   it("requires an Upgrade", async () => {
     const response = await SELF.fetch(`${BASE_URL}/v1/ns/demo/ws`, {
       headers: { Authorization: `Bearer ${AGENT_TOKEN}` },
