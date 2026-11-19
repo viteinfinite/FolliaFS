@@ -31,3 +31,20 @@ for (const file of ["index.html", "app.css"]) {
   cpSync(join(root, "static", file), join(out, file));
 }
 console.log(`editor UI built in ${out}`);
+
+// Include the local stakeholder demos only when their launcher requests them.
+if (process.env.FOLLIA_BRIEFING === "1") {
+  const source = join(root, "../../examples/briefing");
+  const target = join(out, "briefing");
+  mkdirSync(target, { recursive: true });
+  await build({
+    entryPoints: [join(source, "briefing.js")],
+    outfile: join(target, "briefing.js"),
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+  });
+  for (const file of ["budget.html", "pricing.html", "briefing.css"]) {
+    cpSync(join(source, file), join(target, file));
+  }
+}

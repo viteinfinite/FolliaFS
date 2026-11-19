@@ -64,6 +64,19 @@ The tests use their own tokens, set in `worker/vitest.config.ts`.
 curl -s -X POST -H "Authorization: Bearer dev-admin-token" localhost:8787/v1/ns/demo/_admin/bump-epoch
 ```
 
+### Stakeholder demos
+
+With the local development dependencies installed, run this from the repo root and leave it running:
+
+```sh
+./scripts/live-briefings.sh
+```
+
+- [Budget guardrail](http://127.0.0.1:8796/ui/briefing/budget) creates a budget as the agent. Enter a director’s cap, save it as the human, then submit the agent’s stale version to see the conflict.
+- [Pricing release](http://127.0.0.1:8796/ui/briefing/pricing) lets you publish a price across two files in one commit, revert it, and inspect both restored values.
+
+Each run creates a unique folder in the local demo namespace. Expand **Inspect Worker responses** for file paths, versions, and commit history. The launcher binds to loopback, uses the example dev tokens, and stores demo state in `worker/.wrangler/briefings`. Ctrl+C stops the Worker. Set `BRIEFING_PORT` to change the port.
+
 ### Demo
 
 With `pnpm dev` running in `worker/`, in another terminal:

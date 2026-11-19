@@ -1,0 +1,38 @@
+* {box-sizing:border-box}
+:root {font-family:Inter,"Helvetica Neue",Arial,sans-serif;color:#20342d;background:#f7f6ef}
+body {margin:0;--ink:#164637;--light:#d5ed99;--panel:#e6eddb}
+body[data-story=pricing] {--ink:#23385f;--light:#f3cda6;--panel:#e1e5ef;color:#23354f}
+header,main {width:min(1200px,90vw);margin:auto}
+header {height:76px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #aeb7a9;gap:16px}
+header strong {display:flex;align-items:center;gap:10px;font-size:21px;letter-spacing:-1px}
+header i {display:grid;place-items:center;background:var(--ink);color:var(--light);width:32px;height:32px;border-radius:7px;font:italic bold 29px Georgia}
+nav {display:flex;gap:5px} nav a {color:inherit;text-decoration:none;font-size:14px;padding:9px 13px;border-radius:20px}
+[data-story=budget] a[href="budget.html"],[data-story=pricing] a[href="pricing.html"] {background:var(--panel);font-weight:650}
+.intro {padding:clamp(28px,5vh,65px) 0 26px}.eyebrow,.plate,.caption,.receipt,.scale,.file,.steps {font-family:"IBM Plex Mono",ui-monospace,monospace}
+.eyebrow,.plate,.caption {font-size:11px;letter-spacing:.11em;text-transform:uppercase;font-weight:650}
+.eyebrow span {padding:0 8px;color:#7a897e}
+h1,h2,.amount,.price {font-family:"Hedvig Letters Serif",Georgia,serif;font-weight:400;letter-spacing:-.055em}
+h1 {font-size:clamp(46px,6.7vw,94px);line-height:1.03;margin:12px 0}
+#premise,#story {font-size:clamp(16px,1.4vw,20px);line-height:1.5}#premise {margin:0;color:#49594e}
+.spread {display:grid;grid-template-columns:1.35fr 1fr;gap:clamp(24px,5vw,85px);align-items:center}
+.exhibit {background:var(--ink);color:#fffdf4;border-radius:6px;overflow:hidden;box-shadow:0 8px 16px -14px #142b24}
+.plate,.receipt {display:flex;justify-content:space-between;align-items:center;padding:19px 25px}
+.plate {border-bottom:1px solid #ffffff38;color:var(--light)}.plate span+span {text-transform:none;letter-spacing:0;color:#fff;font-weight:400}
+.receipt {border-top:1px solid #ffffff38;font-size:12px;min-height:53px}
+#visual {padding:32px 26px;min-height:213px;background-image:radial-gradient(#ffffff29 .8px,transparent .8px);background-size:10px 10px}
+.caption {margin:0}.amount,.price {font-variant-numeric:lining-nums tabular-nums}
+.amount {font-size:clamp(52px,6.7vw,92px);color:var(--light);margin:6px 0 18px}
+.meter {height:9px;background:#ffffff30}.fill {height:100%;background:var(--light)}.scale {display:flex;justify-content:space-between;font-size:11px;margin-top:9px}
+[data-story=pricing] #visual {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.price-card {background:#fff9ec;color:var(--ink);padding:16px 18px;border-radius:3px}
+.price {font-size:clamp(42px,4.4vw,70px);margin-top:10px}.unit {font-size:13px}.file {display:block;border-top:1px dashed #aaa;margin-top:17px;padding-top:10px;font-size:11px}
+h2 {font-size:clamp(32px,3.4vw,52px);line-height:1.04;margin:15px 0 10px}
+#story {margin:0 0 20px}.controls {display:flex;gap:8px}
+button {cursor:pointer;font:inherit;color:inherit}button:focus-visible,a:focus-visible,summary:focus-visible {outline:3px solid #bd7024;outline-offset:3px}
+.controls button {border-radius:5px;padding:12px 16px;border:1px solid #a6b0a8;background:transparent}.controls #next {background:var(--ink);color:white;border-color:var(--ink)}button:disabled {opacity:.35;cursor:default}
+footer {margin:27px 0 35px;border-top:1px solid #aeb7a9}.steps {display:flex;gap:16px}.steps button {border:0;border-top:3px solid transparent;background:none;padding:12px 4px;font-size:12px}.steps [aria-current=step] {border-color:var(--ink);font-weight:700}
+details {margin:12px 0;color:#48574f;font-size:13px}summary {cursor:pointer;width:fit-content}pre {overflow:auto;max-height:350px;background:white;padding:16px}
+@media(max-width:720px){.spread {grid-template-columns:1fr;gap:15px}.intro {padding:20px 0}.narrative .eyebrow{margin-top:4px}header {height:64px}nav a {font-size:12px;padding:7px}#visual {min-height:0;padding:21px}.plate,.receipt {padding:15px}.price-card{padding:12px}.steps {gap:8px}}
+#edit:not([hidden]) {display:grid;gap:6px;max-width:220px;margin:0 0 16px;font-size:14px;font-weight:600}
+#edit input {width:100%;padding:10px 12px;background:white;border:1px solid #8d9a92;border-radius:5px;color:var(--ink);font:inherit;font-size:18px}
+#run {overflow-wrap:anywhere;font:12px ui-monospace,monospace;color:#52645d}
